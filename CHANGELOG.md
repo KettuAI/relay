@@ -4,6 +4,13 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-07
+
+- Serves `Service-Worker-Allowed: /` on `/assets/media-worker-*` so the web client's media service
+  worker registers at root scope for ranged streaming playback and large file downloads.
+- Allows HTTPS redirects to Kettu's CNB mirror hosts (`cnb.cool` and `asset.cnb.cool`) when
+  updating the web client through `download.kettu.sh`, with the same SHA-256 verification.
+
 ## [0.1.3] - 2026-11-28
 
 - `kettu-relay web update` checks for a newer Kettu web client immediately and hot-reloads it
