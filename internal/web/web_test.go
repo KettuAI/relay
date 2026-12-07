@@ -413,6 +413,119 @@ func TestRedirectsStayOnTheReleaseHosts(t *testing.T) {
 	if !(&Updater{}).allowed(mustURL(t, "https://objects.githubusercontent.com/x")) {
 		t.Fatal("GitHub's asset host is refused")
 	}
+	for _, allowedURL := range []string{
+		"https://cnb.cool/KettuAI/kettu/-/releases/download/v0.1.56/kettu-web-relay.tar.gz",
+		"https://asset.cnb.cool/assets/t/example",
+	} {
+		if !(&Updater{}).allowed(mustURL(t, allowedURL)) {
+			t.Fatalf("CNB mirror host is refused: %s", allowedURL)
+		}
+	}
+	for _, blockedURL := range []string{
+		"http://cnb.cool/x",
+		"http://asset.cnb.cool/x",
+		"https://evil.cnb.cool/x",
+	} {
+		if (&Updater{}).allowed(mustURL(t, blockedURL)) {
+			t.Fatalf("disallowed host is accepted: %s", blockedURL)
+		}
+	}
+}
+
+func TestServesMediaWorkerWithServiceWorkerAllowed(t *testing.T) {
+	files := append([]entry{}, client...)
+	files = append(files, entry{name: "./assets/media-worker-abcd.js", body: "self.onfetch = null"})
+	g := newGitHub(t)
+	g.publish("v0.2.0", tarball(t, files))
+	u := g.updater(t)
+	if ok, err := u.Update(context.Background()); err != nil || !ok {
+		t.Fatalf("update: %v %v", ok, err)
+	}
+	server := httptest.NewServer(Handler(u, true))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/assets/media-worker-abcd.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "self.onfetch = null" {
+		t.Fatalf("media worker: %d %q", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Service-Worker-Allowed"); got != "/" {
+		t.Errorf("Service-Worker-Allowed = %q, want %q", got, "/")
+	}
+	if got := resp.Header.Get("Cache-Control"); got != immutable {
+		t.Errorf("Cache-Control = %q, want %q", got, immutable)
+	}
+
+	for _, p := range []string{"/", "/assets/app-1234.js", "/assets/media-worker-missing.js"} {
+		r, err := http.Get(server.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if got := r.Header.Get("Service-Worker-Allowed"); got != "" {
+			t.Errorf("%s: unexpected Service-Worker-Allowed %q", p, got)
+		}
+	}
+}
+
+func TestDownloadServiceFollowsMultiHopMirrorRedirects(t *testing.T) {
+	archive := tarball(t, client)
+	sum := sha256.Sum256(archive)
+	sums := hex.EncodeToString(sum[:]) + "  " + Archive + "\n"
+
+	assetCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/assets/t/blob" {
+			w.Write(archive)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer assetCDN.Close()
+
+	cnbEdge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/download/v0.3.0/"+Archive {
+			http.Redirect(w, r, assetCDN.URL+"/assets/t/blob", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cnbEdge.Close()
+
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			http.Redirect(w, r, "/tag/v0.3.0", http.StatusFound)
+		case "/download/v0.3.0/" + Checksums:
+			io.WriteString(w, sums)
+		case "/download/v0.3.0/" + Archive:
+			http.Redirect(w, r, cnbEdge.URL+"/download/v0.3.0/"+Archive, http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	g := newGitHub(t)
+	g.server.Close()
+	u := g.updater(t)
+	u.Mirror = mirror.URL
+	u.Hosts = append(
+		u.Hosts,
+		strings.TrimPrefix(mirror.URL, "http://"),
+		strings.TrimPrefix(cnbEdge.URL, "http://"),
+		strings.TrimPrefix(assetCDN.URL, "http://"),
+	)
+	ok, err := u.Update(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("multi-hop mirror update failed: %v %v", ok, err)
+	}
+	if _, tag := u.Current(); tag != "v0.3.0" {
+		t.Fatalf("serving %q, want v0.3.0", tag)
+	}
 }
 
 func mustURL(t *testing.T, s string) *url.URL {
