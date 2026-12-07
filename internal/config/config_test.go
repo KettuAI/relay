@@ -1,9 +1,15 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/KettuAI/relay/relay"
 )
 
 func parse(env map[string]string) (Config, error) {
@@ -147,6 +153,57 @@ func TestAdmittedOnlyFromTrustedProxies(t *testing.T) {
 		req.RemoteAddr = c.remote
 		if got := c.cfg.Admitted(req); got != c.want {
 			t.Errorf("%s: admitted %v", c.remote, got)
+		}
+	}
+}
+
+func TestDiscoveryAndAccountModeConfig(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysJSON, _ := json.Marshal(map[string]string{"k1": relay.Encode(pub)})
+
+	// 默认开启发现，处于访问密钥模式。
+	def, err := parse(map[string]string{})
+	if err != nil || !def.Discovery || def.AccountMode() {
+		t.Fatalf("default config: %+v err=%v", def, err)
+	}
+
+	// 可显式关闭发现。
+	off, err := parse(map[string]string{"KETTU_RELAY_DISCOVERY": "off"})
+	if err != nil || off.Discovery {
+		t.Fatalf("discovery off: %+v err=%v", off, err)
+	}
+
+	// 支持通过 JSON 字符串或文件加载公钥，并配置外部校验地址与 CORS 白名单。
+	keyFile := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(keyFile, keysJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := parse(map[string]string{
+		"KETTU_RELAY_TOKEN_KEYS_FILE": keyFile,
+		"KETTU_RELAY_VERIFY_URL":      "https://account.example.com/api/v1/relay/verify",
+		"KETTU_RELAY_VERIFY_SECRET":   "shared-secret",
+		"KETTU_RELAY_CORS_ORIGINS":    "https://app.example.com, http://127.0.0.1:5173",
+	})
+	if err != nil || !acc.AccountMode() || len(acc.TokenKeys) != 1 || acc.VerifyURL == "" || len(acc.CORSOrigins) != 2 {
+		t.Fatalf("account mode config: %+v err=%v", acc, err)
+	}
+
+	// 冲突或非法配置应被拒绝。
+	for _, env := range []map[string]string{
+		{"KETTU_RELAY_DISCOVERY": "maybe"},
+		{"KETTU_RELAY_TOKEN_KEYS": "{}"},
+		{"KETTU_RELAY_TOKEN_KEYS": string(keysJSON), "KETTU_RELAY_TOKEN_KEYS_FILE": keyFile},
+		{"KETTU_RELAY_TOKEN_KEYS": string(keysJSON), "KETTU_RELAY_ACCESS_KEY": "krk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		{"KETTU_RELAY_VERIFY_URL": "http://account.example.com/verify"},
+		{"KETTU_RELAY_VERIFY_SECRET": "orphan"},
+		{"KETTU_RELAY_CORS_ORIGINS": "http://app.example.com"},
+		{"KETTU_RELAY_CORS_ORIGINS": "https://app.example.com/path"},
+	} {
+		if _, err := parse(env); err == nil {
+			t.Errorf("expected config error for %v", env)
 		}
 	}
 }

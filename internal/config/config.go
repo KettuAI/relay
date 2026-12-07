@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KettuAI/relay/internal/tokencheck"
 	"github.com/KettuAI/relay/link"
 )
 
@@ -61,6 +63,16 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 	// Web serves the web client, where the mode allows it.
 	Web bool
+	// Discovery 控制是否暴露 GET /v1/hosts 主机发现端点与 hosts feature（默认开启）。
+	Discovery bool
+	// TokenKeys 是通过 KETTU_RELAY_TOKEN_KEYS 或 KETTU_RELAY_TOKEN_KEYS_FILE 加载的 kr1. 公钥集。
+	TokenKeys map[string]string
+	// VerifyURL 是可选的自建账号令牌校验端点（KETTU_RELAY_VERIFY_URL）。
+	VerifyURL string
+	// VerifySecret 是调用 VerifyURL 时附带的共享密钥（KETTU_RELAY_VERIFY_SECRET）。
+	VerifySecret string
+	// CORSOrigins 是允许跨源访问 GET /v1/hosts 的额外浏览器源白名单（KETTU_RELAY_CORS_ORIGINS）。
+	CORSOrigins []string
 	// Warnings are settings that work but deserve the operator's attention, for the log.
 	Warnings []string
 
@@ -177,6 +189,64 @@ func Parse(getenv func(string) string) (Config, error) {
 	case "off":
 	default:
 		return Config{}, errors.New("KETTU_RELAY_WEB is on or off")
+	}
+
+	switch strings.ToLower(get("KETTU_RELAY_DISCOVERY")) {
+	case "", "on":
+		c.Discovery = true
+	case "off":
+		c.Discovery = false
+	default:
+		return Config{}, errors.New("KETTU_RELAY_DISCOVERY is on or off")
+	}
+
+	tokenKeysRaw := get("KETTU_RELAY_TOKEN_KEYS")
+	tokenKeysFile := get("KETTU_RELAY_TOKEN_KEYS_FILE")
+	if tokenKeysRaw != "" && tokenKeysFile != "" {
+		return Config{}, errors.New("set only one of KETTU_RELAY_TOKEN_KEYS and KETTU_RELAY_TOKEN_KEYS_FILE")
+	}
+	if tokenKeysFile != "" {
+		b, readErr := os.ReadFile(tokenKeysFile)
+		if readErr != nil {
+			return Config{}, fmt.Errorf("read KETTU_RELAY_TOKEN_KEYS_FILE: %w", readErr)
+		}
+		tokenKeysRaw = strings.TrimSpace(string(b))
+	}
+	if tokenKeysRaw != "" {
+		keys, keyErr := parseTokenKeysRaw(tokenKeysRaw)
+		if keyErr != nil {
+			return Config{}, keyErr
+		}
+		c.TokenKeys = keys
+	}
+
+	if verifyRaw := get("KETTU_RELAY_VERIFY_URL"); verifyRaw != "" {
+		verifyURL, vErr := parseVerifyURL(verifyRaw)
+		if vErr != nil {
+			return Config{}, vErr
+		}
+		c.VerifyURL = verifyURL
+	}
+	c.VerifySecret = get("KETTU_RELAY_VERIFY_SECRET")
+	if c.VerifySecret != "" && c.VerifyURL == "" {
+		return Config{}, errors.New("KETTU_RELAY_VERIFY_SECRET requires KETTU_RELAY_VERIFY_URL")
+	}
+	if c.AccessKey != "" && c.AccountMode() {
+		return Config{}, errors.New("KETTU_RELAY_ACCESS_KEY cannot be combined with KETTU_RELAY_TOKEN_KEYS or KETTU_RELAY_VERIFY_URL")
+	}
+
+	if corsRaw := get("KETTU_RELAY_CORS_ORIGINS"); corsRaw != "" {
+		for _, part := range strings.Split(corsRaw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			origin, oErr := parseCORSOrigin(part)
+			if oErr != nil {
+				return Config{}, oErr
+			}
+			c.CORSOrigins = append(c.CORSOrigins, origin)
+		}
 	}
 
 	var err error
@@ -344,4 +414,54 @@ func remoteAddr(s string) netip.Addr {
 	}
 	addr, _ := netip.ParseAddr(s)
 	return addr.Unmap()
+}
+
+// AccountMode 返回中继是否处于自定义账号令牌鉴权模式（而非默认访问密钥模式）。
+func (c Config) AccountMode() bool {
+	return len(c.TokenKeys) > 0 || c.VerifyURL != ""
+}
+
+func parseTokenKeysRaw(raw string) (map[string]string, error) {
+	if _, err := tokencheck.ParsePublicKeysJSON([]byte(raw)); err != nil {
+		return nil, fmt.Errorf("KETTU_RELAY_TOKEN_KEYS: %w", err)
+	}
+	var keys map[string]string
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		return nil, fmt.Errorf("KETTU_RELAY_TOKEN_KEYS: %w", err)
+	}
+	return keys, nil
+}
+
+func parseVerifyURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return "", errors.New("KETTU_RELAY_VERIFY_URL must be an https URL (or http on loopback)")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !link.Loopback(u.Hostname()) {
+			return "", errors.New("KETTU_RELAY_VERIFY_URL must use https unless on a loopback address")
+		}
+	default:
+		return "", errors.New("KETTU_RELAY_VERIFY_URL must use https (or http on loopback)")
+	}
+	return u.String(), nil
+}
+
+func parseCORSOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("KETTU_RELAY_CORS_ORIGINS: %q is not an origin like https://app.example.com", raw)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !link.Loopback(u.Hostname()) {
+			return "", fmt.Errorf("KETTU_RELAY_CORS_ORIGINS: %q must use https unless on loopback", raw)
+		}
+	default:
+		return "", fmt.Errorf("KETTU_RELAY_CORS_ORIGINS: %q must use https or loopback http", raw)
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host), nil
 }

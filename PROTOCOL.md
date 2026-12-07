@@ -13,16 +13,25 @@ the Noise messages of Kettu's encrypted channel; the relay cannot read them.
 
 The facts a client of a self-hosted relay relies on:
 
-- **Discovery.** `GET /v1` answers `{"relay":"kettu","protocol":1,"regions":[],"features":[...],"version":"0.1.0"}`.
-  A self-hosted relay lists `access-key` and `drain`, and `web` while it serves the web client.
-  `regions` is always an empty array. `version` is the program's version and may be missing on
-  other relays.
-- **Host sign-in.** The host puts the relay's access key in the sign-in message's existing `token`
-  field: `{"type":"sign-in","publicKey":"...","signature":"...","token":"krk_..."}`. The relay
-  compares it in constant time; a wrong key closes the socket with 4401.
-- **Devices.** A device sends `{"type":"connect","features":["drain"]}` with **no `token` field**.
+- **Discovery.** `GET /v1` answers `{"relay":"kettu","protocol":1,"regions":[],"features":[...],"version":"0.2.0"}`.
+  In default access-key mode a self-hosted relay lists `access-key`, `hosts` (unless `KETTU_RELAY_DISCOVERY=off`),
+  and `drain`, plus `web` while it serves the web client. In account token mode (`KETTU_RELAY_TOKEN_KEYS` or
+  `KETTU_RELAY_VERIFY_URL`), it lists `hosts` (unless disabled), `relay-tokens` (when public keys are configured),
+  and `drain` (plus `web` if enabled), without `access-key`. `regions` is always an empty array on a standalone
+  relay. `version` is the program's version and may be missing on other relays.
+- **Host sign-in.** In access-key mode, the host puts the relay's access key in the sign-in message's
+  existing `token` field: `{"type":"sign-in","publicKey":"...","signature":"...","token":"krk_..."}`.
+  The relay compares it in constant time; a wrong key closes the socket with 4401. In account token mode,
+  the host sends an account access token or a signed `kr1.` relay token in `token`.
+- **Devices.** In access-key mode, a device sends `{"type":"connect","features":["drain"]}` with **no `token` field**.
   The relay also takes an empty or any other token and ignores it. A device must never send a Kettu
-  account token to a relay it does not trust for one.
+  account token to a relay it does not trust for one. In account token mode, the device must include a
+  valid token belonging to the same account as the target host; otherwise the relay closes with 4403.
+- **Host listing (`GET /v1/hosts`).** When the relay lists `hosts`, signed-in discoverable hosts send a
+  `profile` message on their control socket and authorized clients query `GET /v1/hosts` with
+  `Authorization: Bearer <credential>` (the relay's `krk_...` access key in access-key mode, or an account /
+  `kr1.` relay token in account token mode). Access-key discovery requires no Kettu account and enforces no
+  device-count quota.
 - **The link.** `kettu-relay link` prints `<origin>#key=<access key>`, plus `&pin=<pin>` for a relay at
   an IP address: `https://relay.example.com#key=krk_...` or
   `https://203.0.113.7#key=krk_...&pin=...`. The origin is `https://host[:port]` with no path; it
@@ -83,8 +92,18 @@ without padding: 26 characters of `a-z2-7`. Tokens and nonces are 32 random byte
    and the host has 10 seconds to open the accept socket.
 
 Once ready, a host may send `{"type":"token","token":"<credential>"}` to renew its credential, and
-`{"type":"profile",...}`, which only relays with the `hosts` feature use and others drop. Anything
-else, or anything before sign-in, closes the socket with 4400.
+`{"type":"profile","profile":{"key":"<x25519>","name":"<name>","platform":"<platform>"}}` (or
+`{"type":"profile","profile":null}` to hide itself) to publish its discovery metadata on relays with
+the `hosts` feature. Relays without `hosts` accept and ignore `profile` messages. Anything else, or
+anything before sign-in, closes the socket with 4400.
+
+Profile field rules:
+
+| Field | Validation |
+| --- | --- |
+| `key` | The host's raw 32-byte X25519 static public key in base64url without padding (43 characters). |
+| `name` | Non-empty display name, trimmed, at most 64 UTF-16 code units, no control characters (`< 0x20` or `0x7f`–`0x9f`). |
+| `platform` | Platform identifier matching `^[a-z0-9_-]{1,32}$` (e.g. `darwin`, `linux`, `win32`). |
 
 ### Device socket: `/v1/hosts/<id>/connect`
 
@@ -133,12 +152,156 @@ gets 404.
 
 | Feature | Meaning |
 | --- | --- |
-| `access-key` | Hosts sign in with the relay's access key in `token`; devices bring no token. |
+| `access-key` | Hosts sign in with the relay's access key in `token`; devices bring no token on `/connect`. |
+| `hosts` | Hosts may publish a `profile` on their control socket and authorized clients may list online discoverable hosts via `GET /v1/hosts`. |
+| `relay-tokens` | The relay verifies short-lived Ed25519-signed `kr1.` relay tokens offline using configured public keys. |
+| `regions` | The relay serves a signed regional relay catalog at `GET /v1/regions`. |
 | `drain` | The relay is about to stop and tells ready hosts, and joined devices whose `connect` listed `drain`, `{"type":"drain"}`. They move elsewhere and close their sockets themselves. |
 | `web` | The relay serves the Kettu web client at its own origin, with the pairing page at `/pair`. |
 
-Kettu's own relays list further features, which a self-hosted relay does not have: `hosts`,
-`regions`, `relay-tokens` and `reports`.
+Multi-region deployments may also advertise `reports` for client latency reporting.
+
+## Host discovery (`GET /v1/hosts`)
+
+When a relay advertises `hosts`, clients discover online hosts with:
+
+```http
+GET /v1/hosts
+Authorization: Bearer <credential>
+```
+
+- **In `access-key` mode**: `<credential>` is the relay's access key (`krk_...`), compared in constant
+  time. Every currently signed-in host that sent a non-null `profile` is returned. There is no account
+  requirement and no per-account device cap.
+- **In account token mode**: `<credential>` is a `kr1.` relay token or an account access token verified
+  against the configured public keys or verify endpoint. Only currently signed-in, non-expired hosts
+  belonging to the **same account** that sent a non-null `profile` are returned. If the host's verified
+  grant carries a non-empty token family id, it is returned as `clientId` (always sourced from the verified
+  grant, never trusted from the host's `profile` frame).
+
+Response (`200 OK`, `Cache-Control: no-store`, `Vary: Origin`):
+
+```json
+{
+  "hosts": [
+    {
+      "id": "eh7ddx5bksrgcytl7bkai36se4",
+      "key": "<43-char base64url X25519 public key>",
+      "name": "Mac Studio",
+      "platform": "darwin",
+      "clientId": "optional-token-family-id"
+    }
+  ]
+}
+```
+
+- Hosts are sorted ascending by `name`, then by `id`, comparing UTF-16 code units, and capped at 64 entries.
+- Error responses are JSON `{"error":"<code>"}` with `Cache-Control: no-store`:
+  - `401` `unauthorized` — missing, malformed, revoked, expired, or mismatched credential.
+  - `405` `Method Not Allowed` (`Allow: GET, OPTIONS`) — methods other than `GET` / `OPTIONS`.
+  - `429` `too_many` — per-address rate limit exceeded (default 120 requests/minute).
+  - `503` `unavailable` — upstream token verification failed temporarily.
+- Cross-origin browser requests (`Origin` header) receive `Access-Control-Allow-Origin: <origin>` only
+  when `<origin>` matches the relay's own origin or an explicitly configured origin in
+  `KETTU_RELAY_CORS_ORIGINS` (never `*`).
+
+After selecting a discovered host, the client connects to `/v1/hosts/<id>/connect` (without a token in
+`access-key` mode, or with the same account's token in account mode) and performs a Noise_IK handshake
+with prologue `"kettu-channel/1 discover"`, followed by commit-then-reveal 6-digit code confirmation
+approved by both sides before the host adds the device.
+
+## Signed relay tokens (`kr1.`)
+
+Relays advertising `relay-tokens` verify short-lived Ed25519 tokens without contacting the account
+service on every connection:
+
+```text
+kr1.<payload>.<signature>
+```
+
+- `<payload>` is unpadded base64url of a UTF-8 JSON object (at most 1024 base64url characters):
+  ```json
+  { "k": "<key-id>", "a": "<account-id>", "f": "<token-family-id>", "i": 1733572800000, "e": 1733616000000 }
+  ```
+  - `k`: signing key id matching `^[A-Za-z0-9_-]{1,16}$`.
+  - `a`: account id matching `^[A-Za-z0-9_-]{1,64}$`.
+  - `f`: client token family id matching `^[A-Za-z0-9_-]{1,64}$`.
+  - `i`, `e`: issued-at and expires-at timestamps in Unix milliseconds (`e > i`, `e - i <= 24h`).
+- `<signature>` is the unpadded base64url 64-byte Ed25519 signature over the UTF-8 string:
+  ```text
+  kettu-relay-token/1\n<payload>
+  ```
+- Relays allow a 5-minute clock-skew grace window past `e` (and before `i`).
+
+## Signed region catalog (`GET /v1/regions`)
+
+Relays advertising `regions` serve `GET /v1/regions` (`HEAD` and `OPTIONS` supported, `ETag` / `If-None-Match`
+supported, `Access-Control-Allow-Origin: *`, `Cache-Control: no-cache`) returning:
+
+```json
+{
+  "key": "<key-id>",
+  "payload": "<base64url UTF-8 JSON>",
+  "signature": "<base64url 64-byte Ed25519 signature>"
+}
+```
+
+- `<signature>` is Ed25519 over `"kettu-regions/1\n" + payload`.
+- Decoded `<payload>` JSON:
+  ```json
+  {
+    "serial": 1,
+    "issuedAt": 1733572800000,
+    "place": { "country": "US", "asn": 64512 },
+    "regions": [
+      {
+        "id": "us-west",
+        "name": "US West",
+        "names": { "en": "US West", "zh-CN": "美国西部" },
+        "country": "US",
+        "url": "https://us-west.relay.example.com",
+        "pin": null,
+        "state": "active"
+      }
+    ],
+    "stun": ["stun.example.com:3478"]
+  }
+  ```
+  - `state` is `"active"` or `"probe"`. Regions reached by bare IP set `pin` to the 43-char base64url
+    SPKI SHA-256 certificate pin; domain regions set `pin` to `null`.
+  - Desktop and daemon clients accept additional custom region signing keys via `KETTU_REGION_KEYS`
+    (`id=base64urlKey,...`).
+
+## Self-hosted account service contract
+
+Desktop and daemon clients can point to a compatible self-hosted account service and main relay via
+`KETTU_ACCOUNT_URL` and `KETTU_RELAY_URL` (web and mobile builds configure these at build time). To run
+`kettu-relay` alongside a self-hosted account service, configure `KETTU_RELAY_TOKEN_KEYS` (or
+`KETTU_RELAY_TOKEN_KEYS_FILE`) and/or `KETTU_RELAY_VERIFY_URL`.
+
+### Account service HTTP endpoints expected by Kettu clients
+
+| Method & Path | Auth | Purpose & Response Shape |
+| --- | --- | --- |
+| `POST /api/oauth/token` | Form (`application/x-www-form-urlencoded`) | OAuth 2.0 token endpoint supporting `grant_type=authorization_code` (PKCE, `client_id` e.g. `kettu-desktop` / `kettu-web`), `grant_type=refresh_token`, and `grant_type=urn:ietf:params:oauth:grant-type:device_code` (`kettu-daemon`). Returns `{"access_token","refresh_token","expires_in"}`. |
+| `POST /api/oauth/device` | Form (`client_id`, `client_info` JSON) | RFC 8628 device authorization start for headless daemons. Returns `{"device_code","user_code","verification_uri","verification_uri_complete"?,"expires_in","interval"}`. |
+| `POST /api/oauth/revoke` | Form (`token`, `token_type_hint`, `client_id`) | RFC 7009 sign-out / family revocation. |
+| `GET /api/v1/me` | `Bearer <access_token>` | Returns `{"account":{"id","email","name","avatarUrl"},"subscription":{"status"},"plan"?,"usage"?,"points"?}`. `plan` (optional) is `{"id","name","maxDevices","storageBytes"}`; `usage` (optional) is `{"devices","storageBytes"}`. |
+| `GET /api/v1/me/clients` | `Bearer <access_token>` | Returns `{"clients":[{"id","kind","name","os","version"?,"lastUsedAt","current"}]}` (up to 200 items, `lastUsedAt` ISO-8601 or ms). |
+| `PATCH /api/v1/me/clients/current` | `Bearer <access_token>` | Optional JSON patch updating `name`, `version`, `os`, `arch`, `deviceId`. |
+| `POST /api/v1/relay/token` | `Bearer <access_token>` | Issues a short-lived `kr1.` relay token for relays advertising `relay-tokens`: returns `{"token":"kr1....","expiresAt":<unix-ms>}`. |
+
+### External verify endpoint (`KETTU_RELAY_VERIFY_URL`)
+
+When `KETTU_RELAY_VERIFY_URL` is configured on `kettu-relay`, the relay validates non-`kr1.` Bearer tokens
+by sending `GET <KETTU_RELAY_VERIFY_URL>` with `Authorization: Bearer <token>` (and optional
+`X-Relay-Verify-Secret: <KETTU_RELAY_VERIFY_SECRET>`, without following redirects):
+
+- `200 OK` JSON in either form:
+  - Dedicated format: `{"accountId":"<id>","familyId":"<optional-family-id>","expiresAt":<optional-unix-ms-or-rfc3339>}`
+  - `/api/v1/me`-compatible format: `{"account":{"id":"<id>"},"clientId":"<optional-family-id>","expiresAt":<optional-unix-ms-or-rfc3339>}`
+- `401` / `403`: token rejected (cached briefly for 1 minute).
+- Any other status or redirect: treated as transient verification failure (`503` on HTTP, `1011` on WebSocket).
 
 ## Changing the protocol
 
