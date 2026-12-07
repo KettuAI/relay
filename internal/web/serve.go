@@ -62,7 +62,10 @@ var sandboxRoutes = map[string]sandboxRoute{
 	"_kettu/frame-viewer.html": {file: "_kettu/frame-viewer.html", csp: sandboxViewerCSP},
 }
 
-const immutable = "public, max-age=31536000, immutable"
+const (
+	immutable         = "public, max-age=31536000, immutable"
+	mediaWorkerPrefix = "assets/media-worker-"
+)
 
 const writeDeadline = time.Minute
 
@@ -221,6 +224,10 @@ func serveFile(w http.ResponseWriter, r *http.Request, root *os.Root, name, cach
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Cache-Control", cache)
+	// 允许位于 /assets/ 下的媒体 Service Worker 注册为整站根作用域，以支持流式播放与下载
+	if strings.HasPrefix(name, mediaWorkerPrefix) {
+		h.Set("Service-Worker-Allowed", "/")
+	}
 	if t, ok := types[path.Ext(name)]; ok {
 		h.Set("Content-Type", t)
 	} else {

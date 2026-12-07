@@ -375,9 +375,16 @@ func checksum(sums []byte, name string) ([]byte, error) {
 	return nil, fmt.Errorf("%s does not list %s", Checksums, name)
 }
 
-// defaultHosts are where the release API and its downloads answer, redirects included, and the
-// download service.
-var defaultHosts = []string{"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "download.kettu.sh"}
+// 允许的 HTTPS 发布与镜像下载域名白名单（含 GitHub、官方下载服务及 CNB 区域加速跳转域名）
+var defaultHosts = []string{
+	"api.github.com",
+	"github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"download.kettu.sh",
+	"cnb.cool",
+	"asset.cnb.cool",
+}
 
 func (u *Updater) allowed(target *url.URL) bool {
 	hosts := u.Hosts
