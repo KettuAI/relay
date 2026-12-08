@@ -164,10 +164,10 @@ All settings are environment variables. Set at most one of the first three, whic
 | `KETTU_RELAY_DEVICES_PER_MINUTE` | `60` | New device connections a minute to one computer from one address. |
 | `KETTU_RELAY_MAX_CONNECTIONS` | `4096` | Connections the relay holds at once; past it new ones are refused with 503. |
 | `KETTU_RELAY_MAX_CONNECTIONS_PER_ADDRESS` | `64` | Connections one address holds at once; past it new ones are refused with 429. |
-| `KETTU_RELAY_MAX_PENDING_DEVICES` | `16` | Devices waiting to connect to one computer; past it the one that waited longest is let go. |
+| `KETTU_RELAY_MAX_PENDING_DEVICES` | `32` | Devices waiting to connect to one computer; past it the one that waited longest is let go. |
 | `KETTU_RELAY_JOIN_TIMEOUT` | `10` | Seconds a connected device has before the computer answers it, else both sides are closed. |
 
-Each computer may have 16 devices connected at once, a message may be up to 64 KiB, and a computer or device has 10 seconds to sign in or connect, as the protocol sets. Devices bring no key, so these limits are what keep strangers who know a computer's id from filling its slots or the relay: the slots of a computer's real devices are not taken by connections that never pair.
+Each computer may have 32 devices connected at once, a message may be up to 64 KiB, and a computer or device has 10 seconds to sign in or connect, as the protocol sets. Devices bring no key, so these limits are what keep strangers who know a computer's id from filling its slots or the relay: the slots of a computer's real devices are not taken by connections that never pair.
 
 
 ## What the relay sees

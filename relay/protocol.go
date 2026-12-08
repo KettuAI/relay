@@ -40,8 +40,8 @@ const (
 	AcceptTimeout = 10 * time.Second
 	// MaxMessage is the longest message in bytes the relay passes; a longer one closes with 1009.
 	MaxMessage = 64 * 1024
-	// MaxDevices is how many device sockets one host id may have at once.
-	MaxDevices = 16
+	// MaxDevices is the default number of joined device sockets one host id may have at once.
+	MaxDevices = 32
 )
 
 // Features a relay may list on GET /v1.
