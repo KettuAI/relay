@@ -111,9 +111,10 @@ Profile field rules:
    The token is what the relay's admission asks for; a self-hosted relay asks for none. The only
    device feature is `drain`.
 2. When the host is signed in, the relay tells it `incoming`; once the host opened the accept
-   socket, the device gets `{"type":"joined"}`. A host has 16 device slots, taken at `connect`: past
-   them the device is closed with 4429. At most 16 more devices may wait before their `connect`;
-   when another arrives, the one that waited longest is closed with 4429.
+   socket, the device gets `{"type":"joined"}`. A host has 32 device slots by default (configurable
+   per relay), taken at `connect`: past them the device is closed with 4429. At most 32 more devices
+   may wait before their `connect` by default; when another arrives, the one that waited longest is
+   closed with 4429.
 3. From then on binary messages pass both ways. Until the first binary message from the host's
    side, the pair is held for 10 seconds (a relay setting), then both sockets are closed with 4408,
    so a device the host never answers does not keep a slot. A text message other than `ping` closes both
@@ -139,7 +140,7 @@ messages. A token that is not one waiting closes it with 4404.
 | 4404 | `offline` | The host is not signed in, did not accept in time, or the accept token is not one. |
 | 4408 | `timeout` | No sign-in or connect within 10 seconds, or a joined pair the host's side did not answer in time. |
 | 4409 | `replaced` | Another sign-in for the same id took this one's place. |
-| 4429 | `too_many` | Too many connections from an address or to a host in a minute, more than 16 devices at once, or a waiting device let go for a newer one. |
+| 4429 | `too_many` | Too many connections from an address or to a host in a minute, more than 32 devices at once (or the relay's configured per-host cap), or a waiting device let go for a newer one. |
 
 A refused upgrade is accepted and closed with its code, since a browser cannot read an HTTP status
 on a failed WebSocket. Only when the relay is under load does it refuse before the upgrade, with an

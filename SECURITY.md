@@ -19,7 +19,7 @@ You will get an answer within a week, and a fix is released before the problem i
   changed.
 - Devices bring no credential. They can only ask the relay to have a computer open a connection to
   them. Caps on the relay's connections and on each address's, rate limits per address and per
-  computer, at most 16 devices per computer, a bounded queue of waiting devices and a deadline for
+  computer, at most 32 devices per computer, a bounded queue of waiting devices and a deadline for
   a joined device the computer never answers keep them from filling a computer's slots or the
   relay; every limit is a setting.
 - `X-Forwarded-For` is believed only from the proxies in `KETTU_RELAY_TRUSTED_PROXIES`. Behind a

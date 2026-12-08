@@ -164,10 +164,10 @@ go run github.com/KettuAI/relay/cmd/kettu-relay@latest
 | `KETTU_RELAY_DEVICES_PER_MINUTE` | `60` | 同一地址每分钟连向同一台电脑的新设备连接数。 |
 | `KETTU_RELAY_MAX_CONNECTIONS` | `4096` | 中继同时保持的连接数；超过后新连接返回 503。 |
 | `KETTU_RELAY_MAX_CONNECTIONS_PER_ADDRESS` | `64` | 同一地址同时保持的连接数；超过后新连接返回 429。 |
-| `KETTU_RELAY_MAX_PENDING_DEVICES` | `16` | 同一台电脑上等待连接的设备数；超过后等得最久的那个被断开。 |
+| `KETTU_RELAY_MAX_PENDING_DEVICES` | `32` | 同一台电脑上等待连接的设备数；超过后等得最久的那个被断开。 |
 | `KETTU_RELAY_JOIN_TIMEOUT` | `10` | 设备连上后等电脑应答的秒数，超时两端都会被关闭。 |
 
-按协议规定，每台电脑同时最多连 16 台设备，一条消息最大 64 KiB，电脑或设备有 10 秒时间完成登录或连接。设备不带密钥，所以正是这些限制，让知道某台电脑 id 的陌生人占不满它的名额、拖不垮中继：从不配对的连接不会挤掉电脑真正设备的名额。
+按协议规定，每台电脑同时最多连 32 台设备，一条消息最大 64 KiB，电脑或设备有 10 秒时间完成登录或连接。设备不带密钥，所以正是这些限制，让知道某台电脑 id 的陌生人占不满它的名额、拖不垮中继：从不配对的连接不会挤掉电脑真正设备的名额。
 
 
 ## 中继能看到什么
