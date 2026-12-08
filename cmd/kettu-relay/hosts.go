@@ -1,0 +1,315 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"slices"
+	"sync"
+	"time"
+	"unicode/utf16"
+
+	"github.com/KettuAI/relay/internal/accesskey"
+	"github.com/KettuAI/relay/internal/config"
+	"github.com/KettuAI/relay/internal/tokencheck"
+	"github.com/KettuAI/relay/internal/web"
+	"github.com/KettuAI/relay/relay"
+)
+
+const (
+	// maxListedHosts 与协议 1 约定一致，单次 GET /v1/hosts 最多返回 64 台在线主机。
+	maxListedHosts = 64
+	// hostsPerMinute 限制单个来源地址每分钟访问 GET /v1/hosts 的次数。
+	hostsPerMinute = 120
+)
+
+var bearerPattern = regexp.MustCompile(`(?i)^Bearer\s+(\S+)$`)
+
+type listedHost struct {
+	ID       string `json:"id"`
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	ClientID string `json:"clientId,omitempty"`
+}
+
+// minuteLimiter 按分钟对每个来源键限流，键数设上限以防高基数内存耗尽。
+type minuteLimiter struct {
+	mu     sync.Mutex
+	minute int64
+	counts map[string]int
+}
+
+func newMinuteLimiter() *minuteLimiter { return &minuteLimiter{counts: map[string]int{}} }
+
+func (l *minuteLimiter) take(key string, limit int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if minute := time.Now().Unix() / 60; minute != l.minute {
+		l.minute = minute
+		l.counts = map[string]int{}
+	}
+	if _, ok := l.counts[key]; !ok && len(l.counts) >= 65536 {
+		return false
+	}
+	l.counts[key]++
+	return l.counts[key] <= limit
+}
+
+// relayRuntime 聚合中继核心、鉴权实现、发现端点与可选网页版处理器，便于 run() 与集成测试共用。
+type relayRuntime struct {
+	cfg     config.Config
+	core    *relay.Relay
+	access  *accesskey.Admission
+	tokens  *tokencheck.Verifier
+	limiter *minuteLimiter
+	handler http.Handler
+}
+
+func newRelayRuntime(
+	cfg config.Config,
+	store *accesskey.Store,
+	updater *web.Updater,
+	ver string,
+) (*relayRuntime, error) {
+	rt := &relayRuntime{
+		cfg:     cfg,
+		limiter: newMinuteLimiter(),
+	}
+
+	var adm relay.Admission
+	if cfg.AccountMode() {
+		var keys tokencheck.PublicKeys
+		if len(cfg.TokenKeys) > 0 {
+			var err error
+			keys, err = tokencheck.ParsePublicKeys(cfg.TokenKeys)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var ext tokencheck.ExternalVerifier
+		if cfg.VerifyURL != "" {
+			ext = tokencheck.NewHTTPVerifier(tokencheck.HTTPVerifierConfig{
+				URL:    cfg.VerifyURL,
+				Secret: cfg.VerifySecret,
+			})
+		}
+		verifier, err := tokencheck.NewVerifier(keys, ext)
+		if err != nil {
+			return nil, err
+		}
+		rt.tokens = verifier
+		adm = tokencheck.Admission{Verifier: verifier}
+	} else {
+		a := accesskey.Admission{Store: store}
+		rt.access = &a
+		adm = a
+	}
+
+	servingWeb := func() bool {
+		if updater == nil {
+			return false
+		}
+		dir, _ := updater.Current()
+		return cfg.Web && dir != ""
+	}
+
+	core, err := relay.New(relay.Options{
+		Admission: adm,
+		Origin:    cfg.RequestOrigin,
+		Address:   cfg.Address,
+		Features: func() []string {
+			var features []string
+			if cfg.AccountMode() {
+				if cfg.Discovery {
+					features = append(features, relay.FeatureHosts)
+				}
+				if rt.tokens != nil && rt.tokens.HasKeys() {
+					features = append(features, relay.FeatureRelayTokens)
+				}
+				features = append(features, relay.FeatureDrain)
+			} else {
+				features = append(features, relay.FeatureAccessKey)
+				if cfg.Discovery {
+					features = append(features, relay.FeatureHosts)
+				}
+				features = append(features, relay.FeatureDrain)
+			}
+			if servingWeb() {
+				features = append(features, relay.FeatureWeb)
+			}
+			return features
+		},
+		Version:                  ver,
+		ConnectionsPerMinute:     cfg.ConnectionsPerMinute,
+		DevicesPerMinute:         cfg.DevicesPerMinute,
+		MaxConnections:           cfg.MaxConnections,
+		MaxConnectionsPerAddress: cfg.MaxConnectionsPerAddress,
+		MaxPendingDevices:        cfg.MaxPendingDevices,
+		JoinTimeout:              cfg.JoinTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rt.core = core
+
+	var pages http.Handler
+	if updater != nil {
+		pages = web.Handler(updater, cfg.HasDomain())
+	}
+
+	rt.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !cfg.Admitted(req) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if cfg.Discovery && req.URL.Path == "/v1/hosts" {
+			rt.serveHosts(w, req)
+			return
+		}
+		if core.Handles(req.URL.Path) {
+			core.ServeHTTP(w, req)
+			return
+		}
+		if !cfg.Web || pages == nil {
+			http.NotFound(w, req)
+			return
+		}
+		pages.ServeHTTP(w, req)
+	})
+	return rt, nil
+}
+
+// corsAllowedOrigin 仅放行与中继自身同源或显式列入 KETTU_RELAY_CORS_ORIGINS 的浏览器来源，绝不使用通配符。
+func (rt *relayRuntime) corsAllowedOrigin(req *http.Request) string {
+	origin := req.Header.Get("Origin")
+	if origin == "" {
+		return ""
+	}
+	if origin == rt.cfg.RequestOrigin(req) {
+		return origin
+	}
+	if slices.Contains(rt.cfg.CORSOrigins, origin) {
+		return origin
+	}
+	return ""
+}
+
+// serveHosts 处理 GET /v1/hosts：
+// - access-key 模式：校验 Authorization: Bearer <access-key>，返回当前密钥下所有上报了 profile 的在线主机；
+// - account 模式：校验账号令牌，仅返回同一账号下未过期且上报了 profile 的在线主机（携带已认证的 clientId）。
+func (rt *relayRuntime) serveHosts(w http.ResponseWriter, req *http.Request) {
+	headers := w.Header()
+	headers.Set("Vary", "Origin")
+	allowedOrigin := rt.corsAllowedOrigin(req)
+	if allowedOrigin != "" {
+		headers.Set("Access-Control-Allow-Origin", allowedOrigin)
+	}
+	switch req.Method {
+	case http.MethodOptions:
+		if allowedOrigin != "" {
+			headers.Set("Access-Control-Allow-Methods", "GET")
+			headers.Set("Access-Control-Allow-Headers", "Authorization")
+			headers.Set("Access-Control-Max-Age", "600")
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodGet:
+	default:
+		headers.Set("Allow", "GET, OPTIONS")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	headers.Set("Cache-Control", "no-store")
+	answer := func(status int, body any) {
+		headers.Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	}
+
+	limit := hostsPerMinute
+	if rt.cfg.ConnectionsPerMinute > limit {
+		limit = rt.cfg.ConnectionsPerMinute
+	}
+	if !rt.limiter.take("hosts:"+rt.cfg.Address(req), limit) {
+		answer(http.StatusTooManyRequests, map[string]string{"error": "too_many"})
+		return
+	}
+
+	m := bearerPattern.FindStringSubmatch(req.Header.Get("Authorization"))
+	if m == nil {
+		answer(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	credential := m[1]
+
+	hosts := []listedHost{}
+	if rt.cfg.AccountMode() {
+		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		defer cancel()
+		g, err := rt.tokens.Verify(ctx, credential)
+		if err != nil {
+			answer(http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+			return
+		}
+		if !rt.tokens.Good(g) {
+			answer(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		now := time.Now()
+		for _, h := range rt.core.Hosts(func(hg relay.Grant) bool {
+			other, ok := hg.(*tokencheck.Grant)
+			return ok && other.Account == g.Account && (other.Deadline().IsZero() || other.Deadline().After(now))
+		}) {
+			if h.Profile == nil {
+				continue
+			}
+			entry := listedHost{
+				ID:       h.ID,
+				Key:      h.Profile.Key,
+				Name:     h.Profile.Name,
+				Platform: h.Profile.Platform,
+			}
+			if hg, ok := h.Grant.(*tokencheck.Grant); ok && hg.Family != "" {
+				entry.ClientID = hg.Family
+			}
+			hosts = append(hosts, entry)
+		}
+	} else {
+		if rt.access == nil || !rt.access.Verify(credential) {
+			answer(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		for _, h := range rt.core.Hosts(func(hg relay.Grant) bool {
+			return !rt.access.Stale(hg)
+		}) {
+			if h.Profile == nil {
+				continue
+			}
+			hosts = append(hosts, listedHost{
+				ID:       h.ID,
+				Key:      h.Profile.Key,
+				Name:     h.Profile.Name,
+				Platform: h.Profile.Platform,
+			})
+		}
+	}
+
+	slices.SortFunc(hosts, func(a, b listedHost) int {
+		if c := compareUTF16(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return compareUTF16(a.ID, b.ID)
+	})
+	if len(hosts) > maxListedHosts {
+		hosts = hosts[:maxListedHosts]
+	}
+	answer(http.StatusOK, map[string][]listedHost{"hosts": hosts})
+}
+
+// compareUTF16 按 UTF-16 码元顺序比较字符串，与客户端及协议 1 保持完全一致。
+func compareUTF16(a, b string) int {
+	return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+}

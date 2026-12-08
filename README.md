@@ -37,9 +37,9 @@
 
 </div>
 
-`kettu-relay` is a self-hosted relay for [Kettu](https://github.com/KettuAI/Kettu) that runs on your own server. Computers running Kettu connect to it with its access key, and your phone, browser, or other computers reach them through it from any network — with no Kettu account required.
+`kettu-relay` is a self-hosted relay for [Kettu](https://github.com/KettuAI/Kettu) that runs on your own server. Computers running Kettu connect to it with its access key, and your phone, browser, or other computers discover and reach them through it from any network — with no Kettu account required and no device-count limit.
 
-It only forwards Kettu's end-to-end encrypted channel (Noise_IK / IKpsk1), so it never sees your sessions, code, files, or keys. It ships as a single Go binary or a small Docker image and can also host the Kettu web client.
+It only forwards Kettu's end-to-end encrypted channel (Noise_IK / IKpsk1), so it never sees your sessions, code, files, or keys. It ships as a single Go binary or a small Docker image, hosts the Kettu web client, supports built-in host discovery (`GET /v1/hosts`) out of the box via access key, and optionally plugs into a self-hosted account service via `KETTU_RELAY_TOKEN_KEYS` / `KETTU_RELAY_VERIFY_URL` (full contract in [PROTOCOL.md](./PROTOCOL.md)).
 
 ## Quick Start
 

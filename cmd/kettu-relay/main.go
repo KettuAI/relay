@@ -27,7 +27,6 @@ import (
 	"github.com/KettuAI/relay/internal/private"
 	"github.com/KettuAI/relay/internal/web"
 	"github.com/KettuAI/relay/link"
-	"github.com/KettuAI/relay/relay"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -92,12 +91,16 @@ func load(logf func(string, ...any)) (setup, error) {
 	if tightened && logf != nil {
 		logf("narrowed %s to mode 0700, readable by the relay's user alone", cfg.DataDir)
 	}
-	store, created, err := accesskey.Load(cfg.DataDir, cfg.AccessKey)
-	if err != nil {
-		return setup{}, err
-	}
-	if created && logf != nil {
-		logf("made a new access key in %s", filepath.Join(cfg.DataDir, accesskey.FileName))
+	var store *accesskey.Store
+	var created bool
+	if !cfg.AccountMode() {
+		store, created, err = accesskey.Load(cfg.DataDir, cfg.AccessKey)
+		if err != nil {
+			return setup{}, err
+		}
+		if created && logf != nil {
+			logf("made a new access key in %s", filepath.Join(cfg.DataDir, accesskey.FileName))
+		}
 	}
 	if err := private.Tree(filepath.Join(cfg.DataDir, "acme")); err != nil {
 		return setup{}, err
@@ -122,6 +125,11 @@ func printLink() error {
 	if err != nil {
 		return err
 	}
+	if s.cfg.AccountMode() {
+		fmt.Println("This relay runs in account token mode (KETTU_RELAY_TOKEN_KEYS / KETTU_RELAY_VERIFY_URL) and has no access key link.")
+		fmt.Printf("Set KETTU_RELAY_URL=%s on clients pointing to your account service.\n", s.cfg.LinkOrigin())
+		return nil
+	}
 	if s.cfg.AccessKey != "" {
 		// A key from the environment is the operator's to keep; it is never printed whole.
 		fmt.Println(s.link().Masked())
@@ -136,6 +144,9 @@ func resetKey() error {
 	s, err := load(nil)
 	if err != nil {
 		return err
+	}
+	if s.cfg.AccountMode() {
+		return errors.New("this relay runs in account token mode and does not use an access key")
 	}
 	if _, err := s.store.Reset(); err != nil {
 		return err
@@ -197,54 +208,17 @@ func run() error {
 		return err
 	}
 	cfg := s.cfg
-	admission := accesskey.Admission{Store: s.store}
 
 	updater := &web.Updater{Dir: filepath.Join(cfg.DataDir, "web")}
 	if cfg.Web {
 		updater.Load()
 	}
-	serving := func() bool {
-		dir, _ := updater.Current()
-		return cfg.Web && dir != ""
-	}
-	r, err := relay.New(relay.Options{
-		Admission: admission,
-		Origin:    cfg.RequestOrigin,
-		Address:   cfg.Address,
-		Features: func() []string {
-			features := []string{relay.FeatureAccessKey, relay.FeatureDrain}
-			if serving() {
-				features = append(features, relay.FeatureWeb)
-			}
-			return features
-		},
-		Version:                  version,
-		ConnectionsPerMinute:     cfg.ConnectionsPerMinute,
-		DevicesPerMinute:         cfg.DevicesPerMinute,
-		MaxConnections:           cfg.MaxConnections,
-		MaxConnectionsPerAddress: cfg.MaxConnectionsPerAddress,
-		MaxPendingDevices:        cfg.MaxPendingDevices,
-		JoinTimeout:              cfg.JoinTimeout,
-	})
+	rt, err := newRelayRuntime(cfg, s.store, updater, version)
 	if err != nil {
 		return err
 	}
-	pages := web.Handler(updater, cfg.HasDomain())
-	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if !cfg.Admitted(req) {
-			http.Error(w, "Forbidden", http.StatusForbidden)
-			return
-		}
-		if r.Handles(req.URL.Path) {
-			r.ServeHTTP(w, req)
-			return
-		}
-		if !cfg.Web {
-			http.NotFound(w, req)
-			return
-		}
-		pages.ServeHTTP(w, req)
-	})
+	r := rt.core
+	handler := rt.handler
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -334,12 +308,22 @@ func run() error {
 		}
 		go updater.Run(ctx, 24*time.Hour, logf)
 	}
-	go s.store.Watch(ctx, 2*time.Second, func() {
-		logf("the access key changed; computers signed in with the old one are cut off")
-		r.Revoke(admission.Stale)
-	})
+	if s.store != nil && rt.access != nil {
+		go s.store.Watch(ctx, 2*time.Second, func() {
+			logf("the access key changed; computers signed in with the old one are cut off")
+			r.Revoke(rt.access.Stale)
+		})
+	}
+
+	if cfg.Discovery {
+		logf("host discovery: on (GET /v1/hosts)")
+	} else {
+		logf("host discovery: off (KETTU_RELAY_DISCOVERY=off)")
+	}
 
 	switch {
+	case cfg.AccountMode():
+		logf("relay at %s, serving account token mode", cfg.LinkOrigin())
 	case s.created:
 		// Shown once, when the key is new; later starts keep it out of the logs.
 		fmt.Printf("\nPaste this link into Kettu, in Settings > Remote access > Your own relay:\n\n  %s\n\n"+

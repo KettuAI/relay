@@ -37,9 +37,9 @@
 
 </div>
 
-`kettu-relay` 是 [Kettu](https://github.com/KettuAI/Kettu) 的开源自建中继，运行在你自己的服务器上。运行 Kettu 的电脑使用访问密钥连上它后，你的手机、浏览器或其他电脑就能在任何网络环境下经它连回这些电脑，完全不需要 Kettu 账号。
+`kettu-relay` 是 [Kettu](https://github.com/KettuAI/Kettu) 的开源自建中继，运行在你自己的服务器上。运行 Kettu 的电脑使用访问密钥连上它后，你的手机、浏览器或其他电脑就能在任何网络环境下经它一键发现并连回这些电脑，完全不需要 Kettu 账号，也不受设备数上限限制。
 
-它只原样转发 Kettu 端到端加密的通信通道（Noise_IK / IKpsk1），看不到你的会话、代码、文件和密钥。整个服务就是一个轻量的 Go 可执行文件或 Docker 镜像，并支持同时托管 Kettu 网页客户端。
+它只原样转发 Kettu 端到端加密的通信通道（Noise_IK / IKpsk1），看不到你的会话、代码、文件和密钥。整个服务就是一个轻量的 Go 可执行文件或 Docker 镜像，内置网页客户端托管与开箱即用的 `GET /v1/hosts` 发现注册表，并可选对接自建账号服务（`KETTU_RELAY_TOKEN_KEYS` / `KETTU_RELAY_VERIFY_URL`，完整契约见 [PROTOCOL.md](./PROTOCOL.md)）。
 
 ## 快速开始
 

@@ -4,6 +4,15 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-08
+
+- Adds self-hosted `/v1/hosts` account-free host discovery and optional custom token authentication
+  (including static tokens, JWKS/JWT verification, and external auth webhooks) so teams and
+  self-hosted deployments can discover and pair machines without a Kettu account (#29).
+- Raises the per-host concurrent device slot cap from 8 to 32 to support multi-device connections
+  alongside dedicated Data Lane channels for port tunnels, file inbox transfers, and live sync
+  push (#34).
+
 ## [0.1.4] - 2026-12-07
 
 - Serves `Service-Worker-Allowed: /` on `/assets/media-worker-*` so the web client's media service
