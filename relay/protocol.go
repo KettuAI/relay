@@ -40,8 +40,8 @@ const (
 	AcceptTimeout = 10 * time.Second
 	// MaxMessage is the longest message in bytes the relay passes; a longer one closes with 1009.
 	MaxMessage = 64 * 1024
-	// MaxDevices is how many device sockets one host id may have at once.
-	MaxDevices = 16
+	// MaxDevices is the default number of joined device sockets one host id may have at once.
+	MaxDevices = 32
 )
 
 // Features a relay may list on GET /v1.
@@ -53,6 +53,10 @@ const (
 	FeatureAccessKey = "access-key"
 	// FeatureWeb: the relay serves the web client at its own origin.
 	FeatureWeb = "web"
+	// FeatureHosts: 支持主机上报 profile 并通过 GET /v1/hosts 列出在线主机。
+	FeatureHosts = "hosts"
+	// FeatureRelayTokens: 支持离线验签 kr1. Ed25519 中继令牌。
+	FeatureRelayTokens = "relay-tokens"
 )
 
 // Close codes, each with the reason clients show.

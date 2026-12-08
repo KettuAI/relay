@@ -115,11 +115,16 @@ go run github.com/KettuAI/relay/cmd/kettu-relay@latest
 
 ## 连上 Kettu
 
-- **每台电脑**：在 Kettu 里打开 **设置 › 远程访问 › 中继**，选 **自己的中继**，粘贴链接，再点 **使用这个中继**。Kettu 先检查中继和密钥，过了才切换。
+- **每台电脑**：在 Kettu 里打开 **设置 › 远程访问 › 中继**，启用 **自己的中继**，粘贴链接，再点 **使用这个中继**。Kettu 先检查中继和密钥，过了才切换。
 - **运行 Kettu daemon 的服务器**：运行 `kettu relay use '<链接>'`，或者把 `KETTU_RELAY_LINK` 设成这个链接，每次启动都会检查并使用它。`kettu relay status` 显示正在用的中继。
-- **你的设备**：照常用 **添加设备** 添加；配对码里带着你的中继，但从不带它的密钥。切换时在线的设备会马上跟过去，而且不需要 Kettu 账号。
+- **免账号发现你的电脑（不限数量）**：`kettu-relay` 默认开启 `hosts` 发现能力，使用访问密钥校验 `GET /v1/hosts`，**无需 Kettu 账号且不受设备数上限限制**。在各台电脑保持开启 **可被发现** 后，配置了同一自建中继链接的其他电脑、中继自带的网页版（输入访问密钥），以及 iOS / Android / HarmonyOS 客户端（**添加电脑 › 从自建中继发现**）均可列出在线电脑，核对 6 位验证码即可一键配对。
+- **你的设备**：同样可以照常用配对链接或二维码添加设备；配对码只带你的中继地址，从不带访问密钥。切换时在线的设备会马上跟过去，且不需要 Kettu 账号。
 
-一台电脑一次只用一个中继。想换回去，在同一个地方选 **Kettu 中继** 或 **不用中继**。
+一台电脑可以独立开启/关闭官方中继与自建中继，也可以仅使用自建中继。
+
+## 自建账号服务 / 令牌鉴权模式（可选）
+
+如果你配合 `KETTU_ACCOUNT_URL` 与 `KETTU_RELAY_URL` 自建了兼容的账号服务，可以配置 `KETTU_RELAY_TOKEN_KEYS`（或 `KETTU_RELAY_TOKEN_KEYS_FILE`）进行 `kr1.` Ed25519 中继令牌离线验签，或配置 `KETTU_RELAY_VERIFY_URL` 对接自定义账号校验端点，使 `kettu-relay` 切换到账号令牌鉴权模式。该模式下不同账号间的主机与设备严格隔离，`GET /v1/hosts` 仅返回调用者所属账号的在线电脑。完整接口契约见 [PROTOCOL.md](../PROTOCOL.md)。
 
 ## 命令
 
@@ -149,14 +154,20 @@ go run github.com/KettuAI/relay/cmd/kettu-relay@latest
 | `KETTU_RELAY_ACME_EMAIL` | | Let's Encrypt 可以就证书联系你的邮箱。 |
 | `KETTU_RELAY_TRUSTED_PROXIES` | 在代理后面时为回环地址，否则为空 | 哪些地址和 CIDR 网段的 `X-Forwarded-For` 可信。 |
 | `KETTU_RELAY_WEB` | `on` | `off` 表示不提供网页版。 |
+| `KETTU_RELAY_DISCOVERY` | `on` | `off` 关闭 `GET /v1/hosts` 主机发现接口，且 `GET /v1` 不再宣告 `hosts`。 |
+| `KETTU_RELAY_TOKEN_KEYS` | | JSON 对象 `{"<kid>":"<base64url Ed25519 公钥>"}`，开启账号令牌模式并支持 `kr1.` 离线验签（不可与 `KETTU_RELAY_ACCESS_KEY` 同时设置）。 |
+| `KETTU_RELAY_TOKEN_KEYS_FILE` | | 指向与 `KETTU_RELAY_TOKEN_KEYS` 同格式 JSON 文件的路径。 |
+| `KETTU_RELAY_VERIFY_URL` | | 账号令牌模式下用于在线校验非 `kr1.` 令牌的 HTTPS（或回环 HTTP）地址（格式见 [PROTOCOL.md](../PROTOCOL.md)）。 |
+| `KETTU_RELAY_VERIFY_SECRET` | | 可选共享密钥，请求 `KETTU_RELAY_VERIFY_URL` 时通过 `X-Relay-Verify-Secret` 头发送。 |
+| `KETTU_RELAY_CORS_ORIGINS` | | 逗号分隔的额外浏览器源白名单（HTTPS 或回环 HTTP），允许跨源调用 `GET /v1/hosts`。 |
 | `KETTU_RELAY_CONNECTIONS_PER_MINUTE` | `120` | 同一地址每分钟的新连接数。 |
 | `KETTU_RELAY_DEVICES_PER_MINUTE` | `60` | 同一地址每分钟连向同一台电脑的新设备连接数。 |
 | `KETTU_RELAY_MAX_CONNECTIONS` | `4096` | 中继同时保持的连接数；超过后新连接返回 503。 |
 | `KETTU_RELAY_MAX_CONNECTIONS_PER_ADDRESS` | `64` | 同一地址同时保持的连接数；超过后新连接返回 429。 |
-| `KETTU_RELAY_MAX_PENDING_DEVICES` | `16` | 同一台电脑上等待连接的设备数；超过后等得最久的那个被断开。 |
+| `KETTU_RELAY_MAX_PENDING_DEVICES` | `32` | 同一台电脑上等待连接的设备数；超过后等得最久的那个被断开。 |
 | `KETTU_RELAY_JOIN_TIMEOUT` | `10` | 设备连上后等电脑应答的秒数，超时两端都会被关闭。 |
 
-按协议规定，每台电脑同时最多连 16 台设备，一条消息最大 64 KiB，电脑或设备有 10 秒时间完成登录或连接。设备不带密钥，所以正是这些限制，让知道某台电脑 id 的陌生人占不满它的名额、拖不垮中继：从不配对的连接不会挤掉电脑真正设备的名额。
+按协议规定，每台电脑同时最多连 32 台设备，一条消息最大 64 KiB，电脑或设备有 10 秒时间完成登录或连接。设备不带密钥，所以正是这些限制，让知道某台电脑 id 的陌生人占不满它的名额、拖不垮中继：从不配对的连接不会挤掉电脑真正设备的名额。
 
 
 ## 中继能看到什么

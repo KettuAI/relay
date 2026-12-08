@@ -362,9 +362,12 @@ func TestJoinedSocketRules(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	h := newHarness(t, Options{ConnectionsPerMinute: 1000, DevicesPerMinute: 1000})
+	if DefaultMaxDevicesPerHost != 32 || MaxDevices != 32 || DefaultMaxPendingDevices != 32 {
+		t.Fatalf("unexpected defaults: devices=%d protocol=%d pending=%d", DefaultMaxDevicesPerHost, MaxDevices, DefaultMaxPendingDevices)
+	}
+	h := newHarness(t, Options{ConnectionsPerMinute: 1000, DevicesPerMinute: 1000, MaxConnectionsPerAddress: 1000})
 	host := h.ready()
-	for range MaxDevices {
+	for range DefaultMaxDevicesPerHost {
 		h.join(host, map[string]any{"type": "connect"})
 	}
 	// Joined devices fill the host's slots; one more is refused once it asks.
@@ -382,6 +385,78 @@ func TestLimits(t *testing.T) {
 	h3.dial("/v1/hosts/" + h3.id + "/connect")
 	again := h3.dial("/v1/hosts/" + h3.id + "/connect")
 	expectClose(t, again, CloseTooMany)
+}
+
+func TestMaxDevicesPerHostOptions(t *testing.T) {
+	// Custom lower cap is enforced and frees slots as pairs close.
+	custom := newHarness(t, Options{
+		ConnectionsPerMinute:     1000,
+		DevicesPerMinute:         1000,
+		MaxConnectionsPerAddress: 1000,
+		MaxDevicesPerHost:        3,
+	})
+	host := custom.ready()
+	first, firstAccept := custom.join(host, map[string]any{"type": "connect"})
+	custom.join(host, map[string]any{"type": "connect"})
+	custom.join(host, map[string]any{"type": "connect"})
+	fourth := custom.dial("/v1/hosts/" + custom.id + "/connect")
+	sendJSON(t, fourth, map[string]any{"type": "connect"})
+	expectClose(t, fourth, CloseTooMany)
+
+	first.Close(websocket.StatusNormalClosure, "")
+	expectClose(t, firstAccept, CloseNormal)
+	waitFor(t, "freed slot", func() bool { return custom.relay.Stats().Pairs == 2 })
+	custom.join(host, map[string]any{"type": "connect"})
+
+	// Custom higher cap allows more than the default 32 slots.
+	higher := newHarness(t, Options{
+		ConnectionsPerMinute:     1000,
+		DevicesPerMinute:         1000,
+		MaxConnectionsPerAddress: 1000,
+		MaxDevicesPerHost:        36,
+	})
+	higherHost := higher.ready()
+	for range 36 {
+		higher.join(higherHost, map[string]any{"type": "connect"})
+	}
+	overHigher := higher.dial("/v1/hosts/" + higher.id + "/connect")
+	sendJSON(t, overHigher, map[string]any{"type": "connect"})
+	expectClose(t, overHigher, CloseTooMany)
+
+	// Negative values fall back to the defaults of 32 joined slots and 32 pending devices.
+	fallback := newHarness(t, Options{
+		ConnectionsPerMinute:     1000,
+		DevicesPerMinute:         1000,
+		MaxConnectionsPerAddress: 1000,
+		MaxDevicesPerHost:        -5,
+		MaxPendingDevices:        -1,
+	})
+	if fallback.relay.opts.MaxDevicesPerHost != DefaultMaxDevicesPerHost || fallback.relay.opts.MaxPendingDevices != DefaultMaxPendingDevices {
+		t.Fatalf("fallback opts: devices=%d pending=%d", fallback.relay.opts.MaxDevicesPerHost, fallback.relay.opts.MaxPendingDevices)
+	}
+	fallbackHost := fallback.ready()
+	for range DefaultMaxDevicesPerHost {
+		fallback.join(fallbackHost, map[string]any{"type": "connect"})
+	}
+	overFallback := fallback.dial("/v1/hosts/" + fallback.id + "/connect")
+	sendJSON(t, overFallback, map[string]any{"type": "connect"})
+	expectClose(t, overFallback, CloseTooMany)
+
+	// Default pending queue holds 32 idle device sockets before evicting the oldest.
+	pending := newHarness(t, Options{
+		ConnectionsPerMinute:     1000,
+		DevicesPerMinute:         1000,
+		MaxConnectionsPerAddress: 1000,
+	})
+	firstPending := pending.dial("/v1/hosts/" + pending.id + "/connect")
+	expectPong(t, firstPending)
+	for range DefaultMaxPendingDevices - 1 {
+		pending.dial("/v1/hosts/" + pending.id + "/connect")
+	}
+	waitFor(t, "pending devices registered", func() bool { return pending.relay.Sockets() == DefaultMaxPendingDevices })
+	expectPong(t, firstPending)
+	pending.dial("/v1/hosts/" + pending.id + "/connect")
+	expectClose(t, firstPending, CloseTooMany)
 }
 
 func TestRevokeAndDrain(t *testing.T) {
@@ -459,7 +534,7 @@ func live(t *testing.T, accept *websocket.Conn) {
 }
 
 func TestFloodOfOneHostLeavesRoomForARealDevice(t *testing.T) {
-	h := newHarness(t, Options{ConnectionsPerMinute: 10000, DevicesPerMinute: 10000, JoinTimeout: 300 * time.Millisecond})
+	h := newHarness(t, Options{ConnectionsPerMinute: 10000, DevicesPerMinute: 10000, MaxConnectionsPerAddress: 1000, JoinTimeout: 300 * time.Millisecond})
 	host := h.ready()
 
 	// Idle sockets from many addresses that never send their connect.
@@ -468,7 +543,7 @@ func TestFloodOfOneHostLeavesRoomForARealDevice(t *testing.T) {
 	}
 	// Devices that join but that the host never takes, which cannot speak the channel.
 	var silent []*websocket.Conn
-	for range MaxDevices {
+	for range DefaultMaxDevicesPerHost {
 		device, _ := h.join(host, map[string]any{"type": "connect"})
 		silent = append(silent, device)
 	}

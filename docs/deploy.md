@@ -115,11 +115,16 @@ Plain http is never served on any other address, since the access key crosses th
 
 ## Connect Kettu
 
-- **On each computer**: in Kettu, open **Settings › Remote access › Relay**, choose **Your own relay**, paste the link and choose **Use this relay**. Kettu checks the relay and the key before it switches.
+- **On each computer**: in Kettu, open **Settings › Remote access › Relay**, enable **Your own relay**, paste the link and choose **Use this relay**. Kettu checks the relay and the key before it switches.
 - **On a server running Kettu's daemon**: `kettu relay use '<link>'`, or set `KETTU_RELAY_LINK` to the link, which is checked and used at every start. `kettu relay status` shows the relay in use.
-- **Your devices**: add them as usual with **Add device**; the pairing code carries your relay, never its key. Devices online when you switch move over at once, and they need no Kettu account.
+- **Discovering computers without a Kettu account**: `kettu-relay` advertises the `hosts` feature by default and serves `GET /v1/hosts` authenticated by the relay's access key, with **no device-count limit**. Keep **Discoverable** enabled on each host; other computers using the same relay link, the relay's own web client (by entering the access key), and the iOS / Android / HarmonyOS apps (via **Add computer › Find on your own relay**) can list online hosts and pair in one click with 6-digit code confirmation.
+- **Your devices**: you can also add devices with a pairing link or QR code as usual; pairing codes carry your relay address, never its access key. Devices online when you switch move over at once, and they need no Kettu account.
 
-A computer uses one relay at a time. To go back, choose **Kettu relay** or **No relay** in the same place.
+A computer can run the official Kettu relay and your own relay independently or use your own relay alone.
+
+## Self-hosted account / token mode (optional)
+
+If you run your own compatible account service alongside `KETTU_ACCOUNT_URL` and `KETTU_RELAY_URL`, configure `kettu-relay` in account token mode instead of access-key mode by setting `KETTU_RELAY_TOKEN_KEYS` (or `KETTU_RELAY_TOKEN_KEYS_FILE`) for offline Ed25519 `kr1.` relay-token verification and/or `KETTU_RELAY_VERIFY_URL` for online token verification. In account token mode, hosts and devices are strictly isolated per account and `GET /v1/hosts` lists only the caller's own hosts. See [PROTOCOL.md](../PROTOCOL.md) for the full wire and account API contract.
 
 ## Commands
 
@@ -149,14 +154,20 @@ All settings are environment variables. Set at most one of the first three, whic
 | `KETTU_RELAY_ACME_EMAIL` | | An address Let's Encrypt may write to about the certificate. |
 | `KETTU_RELAY_TRUSTED_PROXIES` | loopback behind a proxy, else none | Addresses and CIDR ranges whose `X-Forwarded-For` is believed. |
 | `KETTU_RELAY_WEB` | `on` | `off` stops serving the web client. |
+| `KETTU_RELAY_DISCOVERY` | `on` | `off` disables `GET /v1/hosts` host discovery and removes `hosts` from `GET /v1`. |
+| `KETTU_RELAY_TOKEN_KEYS` | | JSON object `{"<kid>":"<base64url Ed25519 public key>"}` enabling account token mode with offline `kr1.` verification (cannot be combined with `KETTU_RELAY_ACCESS_KEY`). |
+| `KETTU_RELAY_TOKEN_KEYS_FILE` | | Path to a JSON file with the same format as `KETTU_RELAY_TOKEN_KEYS`. |
+| `KETTU_RELAY_VERIFY_URL` | | HTTPS (or loopback HTTP) endpoint used to verify non-`kr1.` account tokens in account token mode (see [PROTOCOL.md](../PROTOCOL.md)). |
+| `KETTU_RELAY_VERIFY_SECRET` | | Optional shared secret sent in `X-Relay-Verify-Secret` to `KETTU_RELAY_VERIFY_URL`. |
+| `KETTU_RELAY_CORS_ORIGINS` | | Comma-separated list of extra HTTPS (or loopback HTTP) browser origins allowed to call `GET /v1/hosts` cross-origin. |
 | `KETTU_RELAY_CONNECTIONS_PER_MINUTE` | `120` | New connections a minute from one address. |
 | `KETTU_RELAY_DEVICES_PER_MINUTE` | `60` | New device connections a minute to one computer from one address. |
 | `KETTU_RELAY_MAX_CONNECTIONS` | `4096` | Connections the relay holds at once; past it new ones are refused with 503. |
 | `KETTU_RELAY_MAX_CONNECTIONS_PER_ADDRESS` | `64` | Connections one address holds at once; past it new ones are refused with 429. |
-| `KETTU_RELAY_MAX_PENDING_DEVICES` | `16` | Devices waiting to connect to one computer; past it the one that waited longest is let go. |
+| `KETTU_RELAY_MAX_PENDING_DEVICES` | `32` | Devices waiting to connect to one computer; past it the one that waited longest is let go. |
 | `KETTU_RELAY_JOIN_TIMEOUT` | `10` | Seconds a connected device has before the computer answers it, else both sides are closed. |
 
-Each computer may have 16 devices connected at once, a message may be up to 64 KiB, and a computer or device has 10 seconds to sign in or connect, as the protocol sets. Devices bring no key, so these limits are what keep strangers who know a computer's id from filling its slots or the relay: the slots of a computer's real devices are not taken by connections that never pair.
+Each computer may have 32 devices connected at once, a message may be up to 64 KiB, and a computer or device has 10 seconds to sign in or connect, as the protocol sets. Devices bring no key, so these limits are what keep strangers who know a computer's id from filling its slots or the relay: the slots of a computer's real devices are not taken by connections that never pair.
 
 
 ## What the relay sees

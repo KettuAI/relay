@@ -70,6 +70,9 @@ type Options struct {
 	// MaxConnectionsPerAddress caps the sockets one address holds at once; past it, requests are
 	// refused with 429 before the upgrade.
 	MaxConnectionsPerAddress int
+	// MaxDevicesPerHost caps the joined device sockets one host id may have at once; past it,
+	// a device's connect is closed with 4429.
+	MaxDevicesPerHost int
 	// MaxPendingDevices caps a host id's device sockets that have not joined. When it is full, a
 	// new device takes the place of the oldest one that has not even sent its connect.
 	MaxPendingDevices int
@@ -85,7 +88,8 @@ const (
 	DefaultDevicesPerMinute         = 60
 	DefaultMaxConnections           = 4096
 	DefaultMaxConnectionsPerAddress = 64
-	DefaultMaxPendingDevices        = 16
+	DefaultMaxDevicesPerHost        = MaxDevices
+	DefaultMaxPendingDevices        = 32
 	DefaultJoinTimeout              = 10 * time.Second
 )
 
@@ -203,6 +207,7 @@ func New(opts Options) (*Relay, error) {
 	positive(&opts.DevicesPerMinute, DefaultDevicesPerMinute)
 	positive(&opts.MaxConnections, DefaultMaxConnections)
 	positive(&opts.MaxConnectionsPerAddress, DefaultMaxConnectionsPerAddress)
+	positive(&opts.MaxDevicesPerHost, DefaultMaxDevicesPerHost)
 	positive(&opts.MaxPendingDevices, DefaultMaxPendingDevices)
 	if opts.JoinTimeout <= 0 {
 		opts.JoinTimeout = DefaultJoinTimeout
@@ -578,7 +583,7 @@ func (r *Relay) deviceMessage(s *socket, typ websocket.MessageType, data []byte)
 		r.end(s, CloseForbidden, CloseForbidden)
 		return
 	}
-	if r.joinedDevices(rm) >= MaxDevices {
+	if r.joinedDevices(rm) >= r.opts.MaxDevicesPerHost {
 		r.end(s, CloseTooMany, CloseTooMany)
 		return
 	}
@@ -609,6 +614,10 @@ func (r *Relay) deviceMessage(s *socket, typ websocket.MessageType, data []byte)
 	// The host may have gone, been replaced or been revoked while the device was checked.
 	if rm.host != host {
 		r.end(s, CloseOffline, CloseOffline)
+		return
+	}
+	if r.joinedDevices(rm) >= r.opts.MaxDevicesPerHost {
+		r.end(s, CloseTooMany, CloseTooMany)
 		return
 	}
 	token := NewToken()

@@ -231,3 +231,9 @@ func (a Admission) Stale(g relay.Grant) bool {
 	defer a.Store.mu.Unlock()
 	return !ok || given.generation != a.Store.generation
 }
+
+// Verify 使用常量时间比对校验给定凭据是否匹配当前访问密钥（供 GET /v1/hosts 发现鉴权使用）。
+func (a Admission) Verify(credential string) bool {
+	_, err := a.check(credential)
+	return err == nil
+}
