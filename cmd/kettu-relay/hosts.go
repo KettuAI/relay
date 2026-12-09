@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sync"
@@ -12,8 +13,10 @@ import (
 
 	"github.com/KettuAI/relay/internal/accesskey"
 	"github.com/KettuAI/relay/internal/config"
+	"github.com/KettuAI/relay/internal/syncstore"
 	"github.com/KettuAI/relay/internal/tokencheck"
 	"github.com/KettuAI/relay/internal/web"
+	"github.com/KettuAI/relay/internal/webhooks"
 	"github.com/KettuAI/relay/relay"
 )
 
@@ -57,14 +60,80 @@ func (l *minuteLimiter) take(key string, limit int) bool {
 	return l.counts[key] <= limit
 }
 
-// relayRuntime 聚合中继核心、鉴权实现、发现端点与可选网页版处理器，便于 run() 与集成测试共用。
+// relayRuntime 聚合中继核心、鉴权实现、发现端点、Webhook 网关、零知识同步库与可选网页版处理器，便于 run() 与集成测试共用。
 type relayRuntime struct {
-	cfg     config.Config
-	core    *relay.Relay
-	access  *accesskey.Admission
-	tokens  *tokencheck.Verifier
-	limiter *minuteLimiter
-	handler http.Handler
+	cfg      config.Config
+	core     *relay.Relay
+	access   *accesskey.Admission
+	tokens   *tokencheck.Verifier
+	webhooks *webhooks.Gateway
+	sync     *syncstore.Store
+	limiter  *minuteLimiter
+	handler  http.Handler
+}
+
+type syncAuthAdapter struct {
+	access *accesskey.Admission
+	tokens *tokencheck.Verifier
+}
+
+func (a syncAuthAdapter) Authenticate(ctx context.Context, credential string) (string, error) {
+	if a.tokens != nil {
+		g, err := a.tokens.Verify(ctx, credential)
+		if err != nil {
+			return "", err
+		}
+		if !a.tokens.Good(g) {
+			return "", syncstore.ErrUnauthorized
+		}
+		return g.Account, nil
+	}
+	if a.access == nil || !a.access.Verify(credential) {
+		return "", syncstore.ErrUnauthorized
+	}
+	return "default", nil
+}
+
+type webhookAuthAdapter struct {
+	access *accesskey.Admission
+	tokens *tokencheck.Verifier
+}
+
+func (a webhookAuthAdapter) Authenticate(ctx context.Context, credential string) (webhooks.Identity, error) {
+	if a.tokens != nil {
+		g, err := a.tokens.Verify(ctx, credential)
+		if err != nil {
+			return webhooks.Identity{}, err
+		}
+		if !a.tokens.Good(g) {
+			return webhooks.Identity{}, webhooks.ErrUnauthorized
+		}
+		return webhooks.Identity{
+			Owner:    g.Account,
+			Deadline: g.Deadline(),
+		}, nil
+	}
+	if a.access == nil {
+		return webhooks.Identity{}, webhooks.ErrUnauthorized
+	}
+	gen, ok := a.access.VerifyWithGeneration(credential)
+	if !ok {
+		return webhooks.Identity{}, webhooks.ErrUnauthorized
+	}
+	return webhooks.Identity{
+		Owner:      "default",
+		Generation: gen,
+	}, nil
+}
+
+func (a webhookAuthAdapter) IsStale(id webhooks.Identity) bool {
+	if a.tokens != nil {
+		return !id.Deadline.IsZero() && !id.Deadline.After(time.Now())
+	}
+	if a.access == nil {
+		return true
+	}
+	return a.access.IsGenerationStale(id.Generation)
 }
 
 func newRelayRuntime(
@@ -136,6 +205,12 @@ func newRelayRuntime(
 				}
 				features = append(features, relay.FeatureDrain)
 			}
+			if cfg.Webhooks {
+				features = append(features, relay.FeatureWebhooks)
+			}
+			if cfg.Sync && cfg.DataDir != "" {
+				features = append(features, relay.FeatureSync)
+			}
 			if servingWeb() {
 				features = append(features, relay.FeatureWeb)
 			}
@@ -154,6 +229,44 @@ func newRelayRuntime(
 	}
 	rt.core = core
 
+	if cfg.Webhooks {
+		storePath := ""
+		if cfg.DataDir != "" {
+			storePath = filepath.Join(cfg.DataDir, "webhooks.json")
+		}
+		gw, gwErr := webhooks.New(webhooks.Options{
+			Auth: webhookAuthAdapter{
+				access: rt.access,
+				tokens: rt.tokens,
+			},
+			Address:        cfg.Address,
+			StorePath:      storePath,
+			IPPerMinute:    cfg.WebhooksPerMinute,
+			EntryPerMinute: cfg.WebhookEntriesPerMinute,
+			GracePeriod:    cfg.WebhookGrace,
+		})
+		if gwErr != nil {
+			return nil, gwErr
+		}
+		rt.webhooks = gw
+	}
+
+	if cfg.Sync && cfg.DataDir != "" {
+		syncDir := filepath.Join(cfg.DataDir, "sync")
+		st, stErr := syncstore.New(syncstore.Options{
+			Dir:        syncDir,
+			Auth:       syncAuthAdapter{access: rt.access, tokens: rt.tokens},
+			Address:    cfg.Address,
+			CORSOrigin: rt.corsAllowedOrigin,
+			QuotaBytes: cfg.SyncQuotaBytes,
+			MaxItems:   cfg.SyncMaxItems,
+		})
+		if stErr != nil {
+			return nil, stErr
+		}
+		rt.sync = st
+	}
+
 	var pages http.Handler
 	if updater != nil {
 		pages = web.Handler(updater, cfg.HasDomain())
@@ -162,6 +275,14 @@ func newRelayRuntime(
 	rt.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if !cfg.Admitted(req) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		if rt.webhooks != nil && webhooks.Handles(req.URL.Path) {
+			rt.webhooks.ServeHTTP(w, req)
+			return
+		}
+		if rt.sync != nil && syncstore.Handles(req.URL.Path) {
+			rt.sync.ServeHTTP(w, req)
 			return
 		}
 		if cfg.Discovery && req.URL.Path == "/v1/hosts" {
