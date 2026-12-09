@@ -13,6 +13,7 @@ import (
 
 	"github.com/KettuAI/relay/internal/accesskey"
 	"github.com/KettuAI/relay/internal/config"
+	"github.com/KettuAI/relay/internal/syncstore"
 	"github.com/KettuAI/relay/internal/tokencheck"
 	"github.com/KettuAI/relay/internal/web"
 	"github.com/KettuAI/relay/internal/webhooks"
@@ -59,15 +60,38 @@ func (l *minuteLimiter) take(key string, limit int) bool {
 	return l.counts[key] <= limit
 }
 
-// relayRuntime 聚合中继核心、鉴权实现、发现端点、Webhook 网关与可选网页版处理器，便于 run() 与集成测试共用。
+// relayRuntime 聚合中继核心、鉴权实现、发现端点、Webhook 网关、零知识同步库与可选网页版处理器，便于 run() 与集成测试共用。
 type relayRuntime struct {
 	cfg      config.Config
 	core     *relay.Relay
 	access   *accesskey.Admission
 	tokens   *tokencheck.Verifier
 	webhooks *webhooks.Gateway
+	sync     *syncstore.Store
 	limiter  *minuteLimiter
 	handler  http.Handler
+}
+
+type syncAuthAdapter struct {
+	access *accesskey.Admission
+	tokens *tokencheck.Verifier
+}
+
+func (a syncAuthAdapter) Authenticate(ctx context.Context, credential string) (string, error) {
+	if a.tokens != nil {
+		g, err := a.tokens.Verify(ctx, credential)
+		if err != nil {
+			return "", err
+		}
+		if !a.tokens.Good(g) {
+			return "", syncstore.ErrUnauthorized
+		}
+		return g.Account, nil
+	}
+	if a.access == nil || !a.access.Verify(credential) {
+		return "", syncstore.ErrUnauthorized
+	}
+	return "default", nil
 }
 
 type webhookAuthAdapter struct {
@@ -184,6 +208,9 @@ func newRelayRuntime(
 			if cfg.Webhooks {
 				features = append(features, relay.FeatureWebhooks)
 			}
+			if cfg.Sync && cfg.DataDir != "" {
+				features = append(features, relay.FeatureSync)
+			}
 			if servingWeb() {
 				features = append(features, relay.FeatureWeb)
 			}
@@ -224,6 +251,22 @@ func newRelayRuntime(
 		rt.webhooks = gw
 	}
 
+	if cfg.Sync && cfg.DataDir != "" {
+		syncDir := filepath.Join(cfg.DataDir, "sync")
+		st, stErr := syncstore.New(syncstore.Options{
+			Dir:        syncDir,
+			Auth:       syncAuthAdapter{access: rt.access, tokens: rt.tokens},
+			Address:    cfg.Address,
+			CORSOrigin: rt.corsAllowedOrigin,
+			QuotaBytes: cfg.SyncQuotaBytes,
+			MaxItems:   cfg.SyncMaxItems,
+		})
+		if stErr != nil {
+			return nil, stErr
+		}
+		rt.sync = st
+	}
+
 	var pages http.Handler
 	if updater != nil {
 		pages = web.Handler(updater, cfg.HasDomain())
@@ -236,6 +279,10 @@ func newRelayRuntime(
 		}
 		if rt.webhooks != nil && webhooks.Handles(req.URL.Path) {
 			rt.webhooks.ServeHTTP(w, req)
+			return
+		}
+		if rt.sync != nil && syncstore.Handles(req.URL.Path) {
+			rt.sync.ServeHTTP(w, req)
 			return
 		}
 		if cfg.Discovery && req.URL.Path == "/v1/hosts" {

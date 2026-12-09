@@ -330,6 +330,11 @@ func run() error {
 	} else {
 		logf("bot webhooks: off (KETTU_RELAY_WEBHOOKS=off)")
 	}
+	if cfg.Sync {
+		logf("e2ee sync store: on (/v1/sync/*)")
+	} else {
+		logf("e2ee sync store: off (KETTU_RELAY_SYNC=off)")
+	}
 
 	switch {
 	case cfg.AccountMode():

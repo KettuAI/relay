@@ -159,6 +159,7 @@ gets 404.
 | `regions` | The relay serves a signed regional relay catalog at `GET /v1/regions`. |
 | `drain` | The relay is about to stop and tells ready hosts, and joined devices whose `connect` listed `drain`, `{"type":"drain"}`. They move elsewhere and close their sockets themselves. |
 | `webhooks` | The relay forwards inbound Bot webhook calls at `/hooks/<entryId>` to hosts connected on `/v1/host`. |
+| `sync` | The relay offers a zero-knowledge E2EE sync ciphertext store at `/v1/sync/*`, HTTP-isomorphic with Kettu Cloud sync. |
 | `web` | The relay serves the Kettu web client at its own origin, with the pairing page at `/pair`. |
 
 Multi-region deployments may also advertise `reports` for client latency reporting.
@@ -237,6 +238,26 @@ receive external webhook calls through the relay without any Kettu cloud account
      `405` (`method_not_allowed`), `409` (`rejected`), `429` (`rate_limited`), `503` (`offline` / `timeout`).
    - All webhook secrets and signature checks remain strictly on the Kettu host; the relay never
      stores secrets or request bodies.
+
+## Zero-knowledge E2EE sync store (`sync`)
+
+When a relay advertises `sync` (enabled by default; disable with `KETTU_RELAY_SYNC=off`), authorized
+clients store and pull end-to-end encrypted workspace sync blobs without any Kettu cloud account:
+
+- **Authentication**: `Authorization: Bearer <credential>` — the relay access key (`krk_...`,
+  single default namespace) in access-key mode, or an account token (isolated per account) in
+  account token mode.
+- **Endpoints** (wire-compatible with `/api/v1/sync/*`):
+  - `GET /v1/sync/status`
+  - `GET /v1/sync/items?domain=&since=&includeDeleted=`
+  - `GET /v1/sync/items/<domain>/<itemId>`
+  - `PUT /v1/sync/items/<domain>/<itemId>` (`X-Sync-Schema-Version`, `X-Sync-Vault-Generation`, optional `If-Match` / `If-None-Match` / `X-Sync-Device-Id`, 2 MiB max blob)
+  - `DELETE /v1/sync/items/<domain>/<itemId>` (90-day tombstone, deletes ciphertext blob immediately)
+  - `POST /v1/sync/reset` (deletes all blobs, bumps `vaultGeneration`, resets revision cursor)
+- **Allowed domains**: `settings`, `themes`, `skills`, `mcp`, `workflows`, `commands-roles`,
+  `plugins`, `optional`, `memory`, `secrets`, `hosts-network`, `tasks-board`, `client-prefs`.
+- All blobs are stored opaque on disk (`0600`) under `<data_dir>/sync/`; the relay never sees
+  plaintext or encryption keys.
 
 ## Signed relay tokens (`kr1.`)
 

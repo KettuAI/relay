@@ -74,6 +74,12 @@ type Config struct {
 	WebhookEntriesPerMinute int
 	// WebhookGrace 是主机短暂断线后的重连宽限期（0 表示取默认值 30s）。
 	WebhookGrace time.Duration
+	// Sync 控制是否启用零知识 E2EE 同步密文存储（/v1/sync/*，默认开启）。
+	Sync bool
+	// SyncQuotaBytes 限制单个命名空间的同步密文存储配额字节数（默认 2 GiB；<0 表示无上限）。
+	SyncQuotaBytes int64
+	// SyncMaxItems 限制单个命名空间的活跃同步条目数（0 表示取默认值 20000）。
+	SyncMaxItems int
 	// TokenKeys 是通过 KETTU_RELAY_TOKEN_KEYS 或 KETTU_RELAY_TOKEN_KEYS_FILE 加载的 kr1. 公钥集。
 	TokenKeys map[string]string
 	// VerifyURL 是可选的自建账号令牌校验端点（KETTU_RELAY_VERIFY_URL）。
@@ -220,6 +226,15 @@ func Parse(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("KETTU_RELAY_WEBHOOKS is auto, on or off")
 	}
 
+	switch strings.ToLower(get("KETTU_RELAY_SYNC")) {
+	case "", "on":
+		c.Sync = true
+	case "off":
+		c.Sync = false
+	default:
+		return Config{}, errors.New("KETTU_RELAY_SYNC is on or off")
+	}
+
 	tokenKeysRaw := get("KETTU_RELAY_TOKEN_KEYS")
 	tokenKeysFile := get("KETTU_RELAY_TOKEN_KEYS_FILE")
 	if tokenKeysRaw != "" && tokenKeysFile != "" {
@@ -302,6 +317,13 @@ func Parse(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	c.WebhookGrace = time.Duration(graceSeconds) * time.Second
+
+	if c.SyncQuotaBytes, err = parseQuotaBytes(get("KETTU_RELAY_SYNC_QUOTA")); err != nil {
+		return Config{}, err
+	}
+	if c.SyncMaxItems, err = number(get, "KETTU_RELAY_SYNC_MAX_ITEMS"); err != nil {
+		return Config{}, err
+	}
 	return c, nil
 }
 
@@ -315,6 +337,42 @@ func number(get func(string) string, name string) (int, error) {
 		return 0, fmt.Errorf("%s is a positive number", name)
 	}
 	return n, nil
+}
+
+// parseQuotaBytes 解析 KETTU_RELAY_SYNC_QUOTA（支持纯字节数、KB/MB/GB/TB 后缀或 unlimited）。
+// 返回 0 表示使用默认配额，返回 -1 表示无配额上限。
+func parseQuotaBytes(raw string) (int64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	lower := strings.ToLower(v)
+	if lower == "unlimited" {
+		return -1, nil
+	}
+	mult := int64(1)
+	numPart := lower
+	switch {
+	case strings.HasSuffix(lower, "tb"):
+		mult = 1024 * 1024 * 1024 * 1024
+		numPart = strings.TrimSuffix(lower, "tb")
+	case strings.HasSuffix(lower, "gb"):
+		mult = 1024 * 1024 * 1024
+		numPart = strings.TrimSuffix(lower, "gb")
+	case strings.HasSuffix(lower, "mb"):
+		mult = 1024 * 1024
+		numPart = strings.TrimSuffix(lower, "mb")
+	case strings.HasSuffix(lower, "kb"):
+		mult = 1024
+		numPart = strings.TrimSuffix(lower, "kb")
+	case strings.HasSuffix(lower, "b"):
+		numPart = strings.TrimSuffix(lower, "b")
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(numPart), 10, 64)
+	if err != nil || n <= 0 || n > (1<<62)/mult {
+		return 0, errors.New("KETTU_RELAY_SYNC_QUOTA must be a positive byte size (e.g. 2GB, 512MB) or unlimited")
+	}
+	return n * mult, nil
 }
 
 func or(v, fallback string) string {
