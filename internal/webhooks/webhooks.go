@@ -1,0 +1,1127 @@
+// Package webhooks implements self-hosted Bot Webhook ingress and forwarding for kettu-relay,
+// wire-compatible with Kettu's connectors host protocol:
+//   - Host control WebSocket: GET /v1/host?hostId=<id> (also aliased at /v1/webhooks/host)
+//   - Public webhook ingress: POST|PUT|PATCH /hooks/<entryId>
+//
+// Webhook signatures and secrets stay strictly on the Kettu host; the relay never stores secrets
+// or request bodies and only routes sanitized headers, query strings, and raw bytes (<= 64 KiB).
+package webhooks
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/KettuAI/relay/internal/private"
+)
+
+const (
+	// MaxBodyBytes matches the Kettu connector webhook body cap (64 KiB).
+	MaxBodyBytes = 64 * 1024
+	// MaxQueryBytes matches the Kettu connector webhook query cap (4 KiB).
+	MaxQueryBytes = 4 * 1024
+	// MaxHeaders caps the number of forwarded headers.
+	MaxHeaders = 64
+	// MaxHeaderBytes caps the total bytes of forwarded header names + values.
+	MaxHeaderBytes = 8 * 1024
+	// MaxEntries caps how many webhook entry IDs one `webhooks` frame may register.
+	MaxEntries = 100
+	// MaxReasonLength caps the host's rejection reason length.
+	MaxReasonLength = 200
+	// MaxWSFrameBytes matches the host client's WebSocket max payload (512 KiB).
+	MaxWSFrameBytes = 512 * 1024
+
+	// DefaultIPPerMinute is the default per-IP rate limit on /hooks/<entryId>.
+	DefaultIPPerMinute = 60
+	// DefaultEntryPerMinute is the default per-entry rate limit on /hooks/<entryId>.
+	DefaultEntryPerMinute = 120
+	// DefaultGracePeriod is how long a call waits for a recently disconnected host to reconnect.
+	DefaultGracePeriod = 30 * time.Second
+	// DefaultAckTimeout is how long a webhook HTTP caller waits for the host's answer.
+	DefaultAckTimeout = 10 * time.Second
+	// DefaultAuthTimeout is how long an unauthenticated host socket has to send its auth frame.
+	DefaultAuthTimeout = 10 * time.Second
+
+	writeTimeout      = 10 * time.Second
+	keepaliveInterval = 30 * time.Second
+	retryAfterSeconds = "60"
+)
+
+// WebSocket close codes aligned with Kettu's connectors host protocol.
+const (
+	CloseBadMessage   = 4400
+	CloseUnauthorized = 4401
+	CloseForbidden    = 4403
+	CloseAuthTimeout  = 4408
+	CloseReplaced     = 4409
+)
+
+// ErrUnauthorized indicates the host presented an invalid or expired credential.
+var ErrUnauthorized = errors.New("webhooks: unauthorized")
+
+var (
+	hostIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
+	entryIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
+	bearerPattern  = regexp.MustCompile(`(?i)^Bearer\s+(\S+)$`)
+)
+
+// Priority headers packed first before other caller headers so auth, signing, content-type,
+// and platform event headers are never crowded out by the 64-header / 8 KiB budget.
+var priorityHeaders = map[string]struct{}{
+	"content-type":        {},
+	"authorization":       {},
+	"x-hub-signature-256": {},
+	"x-hub-signature":     {},
+	"x-github-event":      {},
+	"x-github-delivery":   {},
+	"x-codeup-token":      {},
+	"codeup-event":        {},
+	"x-projex-signature":  {},
+	"x-gitlab-token":      {},
+	"x-gitlab-event":      {},
+	"x-gitee-token":       {},
+	"x-gitee-timestamp":   {},
+	"x-gitee-event":       {},
+	"x-webhook-secret":    {},
+	"x-webhook-token":     {},
+	"x-api-key":           {},
+}
+
+// Infrastructure, hop-by-hop, and session headers stripped before forwarding.
+var strippedHeaders = map[string]struct{}{
+	"accept":            {},
+	"accept-encoding":   {},
+	"accept-language":   {},
+	"cache-control":     {},
+	"connection":        {},
+	"content-length":    {},
+	"cookie":            {},
+	"dnt":               {},
+	"forwarded":         {},
+	"host":              {},
+	"keep-alive":        {},
+	"origin":            {},
+	"pragma":            {},
+	"priority":          {},
+	"referer":           {},
+	"set-cookie":        {},
+	"te":                {},
+	"trailer":           {},
+	"transfer-encoding": {},
+	"true-client-ip":    {},
+	"upgrade":           {},
+	"via":               {},
+	"x-amzn-trace-id":   {},
+	"x-real-ip":         {},
+}
+
+var strippedHeaderPrefixes = []string{
+	"cf-",
+	"cdn-",
+	"proxy-",
+	"sec-",
+	"x-forwarded-",
+}
+
+// Identity describes an authenticated webhook host connection.
+type Identity struct {
+	Owner      string
+	Generation uint64
+	Deadline   time.Time
+}
+
+// Authenticator checks host credentials presented on /v1/host.
+type Authenticator interface {
+	Authenticate(ctx context.Context, credential string) (Identity, error)
+	IsStale(id Identity) bool
+}
+
+// Options configures a Gateway. Zero values fall back to safe defaults.
+type Options struct {
+	Auth           Authenticator
+	Address        func(*http.Request) string
+	StorePath      string
+	IPPerMinute    int
+	EntryPerMinute int
+	GracePeriod    time.Duration
+	AckTimeout     time.Duration
+	AuthTimeout    time.Duration
+	Now            func() time.Time
+}
+
+type hostKey struct {
+	owner  string
+	hostID string
+}
+
+type entryBinding struct {
+	HostID    string `json:"hostId"`
+	Owner     string `json:"owner"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+type persistedEntries struct {
+	Version int                     `json:"version"`
+	Entries map[string]entryBinding `json:"entries"`
+}
+
+type webhookAckResult struct {
+	status string
+	reason string
+}
+
+type hostSession struct {
+	key      hostKey
+	identity Identity
+	conn     *websocket.Conn
+	cancel   context.CancelFunc
+
+	writeMu sync.Mutex
+
+	pendingMu sync.Mutex
+	pending   map[string]chan webhookAckResult
+}
+
+func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	return s.conn.Write(wctx, websocket.MessageText, data)
+}
+
+func (s *hostSession) registerPending(deliveryID string) chan webhookAckResult {
+	ch := make(chan webhookAckResult, 1)
+	s.pendingMu.Lock()
+	s.pending[deliveryID] = ch
+	s.pendingMu.Unlock()
+	return ch
+}
+
+func (s *hostSession) resolvePending(deliveryID string, res webhookAckResult) {
+	s.pendingMu.Lock()
+	ch, ok := s.pending[deliveryID]
+	if ok {
+		delete(s.pending, deliveryID)
+	}
+	s.pendingMu.Unlock()
+	if ok {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
+}
+
+func (s *hostSession) clearPending(deliveryID string) {
+	s.pendingMu.Lock()
+	delete(s.pending, deliveryID)
+	s.pendingMu.Unlock()
+}
+
+func (s *hostSession) failAllPending(status string) {
+	s.pendingMu.Lock()
+	all := s.pending
+	s.pending = map[string]chan webhookAckResult{}
+	s.pendingMu.Unlock()
+	for _, ch := range all {
+		select {
+		case ch <- webhookAckResult{status: status}:
+		default:
+		}
+	}
+}
+
+type minuteLimiter struct {
+	mu     sync.Mutex
+	minute int64
+	counts map[string]int
+}
+
+func newMinuteLimiter() *minuteLimiter { return &minuteLimiter{counts: map[string]int{}} }
+
+func (l *minuteLimiter) take(key string, limit int, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if m := now.Unix() / 60; m != l.minute {
+		l.minute = m
+		l.counts = map[string]int{}
+	}
+	if _, ok := l.counts[key]; !ok && len(l.counts) >= 65536 {
+		return false
+	}
+	l.counts[key]++
+	return l.counts[key] <= limit
+}
+
+// Gateway routes inbound /hooks/<entryId> requests to connected Kettu hosts over WebSockets.
+type Gateway struct {
+	auth           Authenticator
+	address        func(*http.Request) string
+	storePath      string
+	ipPerMinute    int
+	entryPerMinute int
+	gracePeriod    time.Duration
+	ackTimeout     time.Duration
+	authTimeout    time.Duration
+	now            func() time.Time
+
+	limiter *minuteLimiter
+
+	mu           sync.Mutex
+	closed       bool
+	hosts        map[hostKey]*hostSession
+	disconnected map[hostKey]time.Time
+	waiters      map[hostKey]map[chan struct{}]struct{}
+	entries      map[string]entryBinding
+}
+
+// New constructs a Gateway and loads any persisted entry routing table from StorePath.
+func New(opts Options) (*Gateway, error) {
+	if opts.Auth == nil {
+		return nil, errors.New("webhooks: Auth is required")
+	}
+	if opts.IPPerMinute <= 0 {
+		opts.IPPerMinute = DefaultIPPerMinute
+	}
+	if opts.EntryPerMinute <= 0 {
+		opts.EntryPerMinute = DefaultEntryPerMinute
+	}
+	if opts.GracePeriod <= 0 {
+		opts.GracePeriod = DefaultGracePeriod
+	}
+	if opts.AckTimeout <= 0 {
+		opts.AckTimeout = DefaultAckTimeout
+	}
+	if opts.AuthTimeout <= 0 {
+		opts.AuthTimeout = DefaultAuthTimeout
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Address == nil {
+		opts.Address = func(r *http.Request) string { return r.RemoteAddr }
+	}
+	g := &Gateway{
+		auth:           opts.Auth,
+		address:        opts.Address,
+		storePath:      opts.StorePath,
+		ipPerMinute:    opts.IPPerMinute,
+		entryPerMinute: opts.EntryPerMinute,
+		gracePeriod:    opts.GracePeriod,
+		ackTimeout:     opts.AckTimeout,
+		authTimeout:    opts.AuthTimeout,
+		now:            opts.Now,
+		limiter:        newMinuteLimiter(),
+		hosts:          map[hostKey]*hostSession{},
+		disconnected:   map[hostKey]time.Time{},
+		waiters:        map[hostKey]map[chan struct{}]struct{}{},
+		entries:        map[string]entryBinding{},
+	}
+	if g.storePath != "" {
+		if err := g.loadEntries(); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+
+func (g *Gateway) loadEntries() error {
+	if _, err := os.Lstat(g.storePath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := private.File(g.storePath); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(g.storePath)
+	if err != nil {
+		return err
+	}
+	var doc persistedEntries
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("webhooks: corrupt route store %s: %w", g.storePath, err)
+	}
+	for id, binding := range doc.Entries {
+		if entryIDPattern.MatchString(id) && hostIDPattern.MatchString(binding.HostID) && binding.Owner != "" {
+			g.entries[id] = binding
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) saveEntriesLocked() error {
+	if g.storePath == "" {
+		return nil
+	}
+	doc := persistedEntries{
+		Version: 1,
+		Entries: g.entries,
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	dir := filepath.Dir(g.storePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".webhooks-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, g.storePath)
+}
+
+// ServeHostWS handles GET /v1/host?hostId=<id> (and /v1/webhooks/host) WebSocket connections.
+func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"}, nil)
+		return
+	}
+
+	hostID := strings.TrimSpace(r.URL.Query().Get("hostId"))
+	if !hostIDPattern.MatchString(hostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_host_id"}, nil)
+		return
+	}
+
+	// Support Authorization: Bearer <token> at upgrade time (preferred), or first-frame auth.
+	var preAuth *Identity
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		m := bearerPattern.FindStringSubmatch(authHeader)
+		if m == nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"}, nil)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), g.authTimeout)
+		id, err := g.auth.Authenticate(ctx, m[1])
+		cancel()
+		if err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"}, nil)
+			} else {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}, nil)
+			}
+			return
+		}
+		preAuth = &id
+	}
+
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "shutting_down"}, nil)
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
+	})
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(MaxWSFrameBytes)
+
+	sessionCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var identity Identity
+	if preAuth != nil {
+		identity = *preAuth
+	} else {
+		authCtx, authCancel := context.WithTimeout(sessionCtx, g.authTimeout)
+		msgType, raw, readErr := conn.Read(authCtx)
+		authCancel()
+		if readErr != nil {
+			if errors.Is(readErr, context.DeadlineExceeded) {
+				_ = conn.Close(websocket.StatusCode(CloseAuthTimeout), "auth_timeout")
+			} else {
+				_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "auth_required")
+			}
+			return
+		}
+		if msgType != websocket.MessageText {
+			_ = conn.Close(websocket.StatusCode(CloseBadMessage), "binary_not_supported")
+			return
+		}
+		var frame struct {
+			Type  string `json:"type"`
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(raw, &frame) != nil || frame.Type != "auth" || frame.Token == "" || len(frame.Token) > 4096 {
+			_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "auth_required")
+			return
+		}
+		vctx, vcancel := context.WithTimeout(sessionCtx, g.authTimeout)
+		id, authErr := g.auth.Authenticate(vctx, frame.Token)
+		vcancel()
+		if authErr != nil {
+			if errors.Is(authErr, ErrUnauthorized) {
+				_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "unauthorized")
+			} else {
+				_ = conn.Close(websocket.StatusInternalError, "auth_unavailable")
+			}
+			return
+		}
+		identity = id
+	}
+
+	session := &hostSession{
+		key:      hostKey{owner: identity.Owner, hostID: hostID},
+		identity: identity,
+		conn:     conn,
+		cancel:   cancel,
+		pending:  map[string]chan webhookAckResult{},
+	}
+
+	if !g.attachSession(session) {
+		_ = conn.Close(websocket.StatusGoingAway, "shutting_down")
+		return
+	}
+	defer g.detachSession(session)
+
+	if err := session.writeJSON(sessionCtx, map[string]any{
+		"type":        "welcome",
+		"hostId":      hostID,
+		"connectedAt": g.now().UnixMilli(),
+	}); err != nil {
+		_ = conn.Close(websocket.StatusInternalError, "welcome_failed")
+		return
+	}
+
+	// Keepalive + optional token expiry monitor.
+	go g.keepaliveLoop(sessionCtx, session)
+
+	for {
+		msgType, raw, err := conn.Read(sessionCtx)
+		if err != nil {
+			return
+		}
+		if msgType != websocket.MessageText {
+			_ = conn.Close(websocket.StatusCode(CloseBadMessage), "binary_not_supported")
+			return
+		}
+		if closeCode, reason := g.handleHostFrame(sessionCtx, session, raw); closeCode != 0 {
+			_ = conn.Close(websocket.StatusCode(closeCode), reason)
+			return
+		}
+	}
+}
+
+func (g *Gateway) keepaliveLoop(ctx context.Context, session *hostSession) {
+	ticker := time.NewTicker(keepaliveInterval)
+	defer ticker.Stop()
+
+	var expiryTimer *time.Timer
+	var expiryC <-chan time.Time
+	if !session.identity.Deadline.IsZero() {
+		wait := time.Until(session.identity.Deadline)
+		if wait < 0 {
+			wait = 0
+		}
+		expiryTimer = time.NewTimer(wait)
+		defer expiryTimer.Stop()
+		expiryC = expiryTimer.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiryC:
+			_ = session.conn.Close(websocket.StatusCode(CloseUnauthorized), "expired")
+			session.cancel()
+			return
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(ctx, writeTimeout)
+			err := session.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				_ = session.conn.Close(websocket.StatusGoingAway, "ping_timeout")
+				session.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (g *Gateway) attachSession(session *hostSession) bool {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	prev := g.hosts[session.key]
+	g.hosts[session.key] = session
+	delete(g.disconnected, session.key)
+	waiters := g.waiters[session.key]
+	delete(g.waiters, session.key)
+	g.mu.Unlock()
+
+	if prev != nil && prev != session {
+		prev.failAllPending("offline")
+		go func(c *websocket.Conn) {
+			_ = c.Close(websocket.StatusCode(CloseReplaced), "replaced")
+			_ = c.CloseNow()
+		}(prev.conn)
+		prev.cancel()
+	}
+	for ch := range waiters {
+		close(ch)
+	}
+	return true
+}
+
+func (g *Gateway) detachSession(session *hostSession) {
+	g.mu.Lock()
+	if g.hosts[session.key] == session {
+		delete(g.hosts, session.key)
+		g.disconnected[session.key] = g.now()
+	}
+	g.mu.Unlock()
+	session.failAllPending("offline")
+}
+
+func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw []byte) (int, string) {
+	var envelope struct {
+		Type       string   `json:"type"`
+		HostID     string   `json:"hostId"`
+		EntryIDs   []string `json:"entryIds"`
+		DeliveryID string   `json:"deliveryId"`
+		Status     string   `json:"status"`
+		Reason     string   `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Type == "" {
+		return CloseBadMessage, "invalid_frame"
+	}
+
+	switch envelope.Type {
+	case "ping":
+		_ = session.writeJSON(ctx, map[string]string{"type": "pong"})
+		return 0, ""
+
+	case "auth":
+		// Already authenticated; ignore duplicate auth frames safely.
+		return 0, ""
+
+	case "hello":
+		if !hostIDPattern.MatchString(envelope.HostID) {
+			return CloseBadMessage, "invalid_frame"
+		}
+		if envelope.HostID != session.key.hostID {
+			return CloseForbidden, "host_id_mismatch"
+		}
+		return 0, ""
+
+	case "webhooks":
+		if len(envelope.EntryIDs) > MaxEntries {
+			return CloseBadMessage, "too_many_entries"
+		}
+		seen := make(map[string]struct{}, len(envelope.EntryIDs))
+		unique := make([]string, 0, len(envelope.EntryIDs))
+		for _, id := range envelope.EntryIDs {
+			if !entryIDPattern.MatchString(id) {
+				return CloseBadMessage, "invalid_entry_id"
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+		routed, taken := g.registerEntries(session.key, unique)
+		_ = session.writeJSON(ctx, map[string]any{
+			"type":     "webhooks_result",
+			"entryIds": routed,
+			"taken":    taken,
+		})
+		return 0, ""
+
+	case "webhook_ack":
+		if envelope.DeliveryID == "" {
+			return CloseBadMessage, "invalid_frame"
+		}
+		switch envelope.Status {
+		case "accepted", "invalid_signature", "rate_limited", "rejected":
+		default:
+			return CloseBadMessage, "invalid_frame"
+		}
+		reason := truncateRunes(envelope.Reason, MaxReasonLength)
+		session.resolvePending(envelope.DeliveryID, webhookAckResult{
+			status: envelope.Status,
+			reason: reason,
+		})
+		return 0, ""
+
+	default:
+		return CloseBadMessage, "invalid_frame"
+	}
+}
+
+func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []string, taken []string) {
+	routed = []string{}
+	taken = []string{}
+	want := make(map[string]struct{}, len(entryIDs))
+	for _, id := range entryIDs {
+		want[id] = struct{}{}
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	nowMs := g.now().UnixMilli()
+	changed := false
+
+	// Remove entries previously registered to this exact (owner, hostID) that are no longer listed.
+	for id, existing := range g.entries {
+		if existing.Owner == key.owner && existing.HostID == key.hostID {
+			if _, keep := want[id]; !keep {
+				delete(g.entries, id)
+				changed = true
+			}
+		}
+	}
+
+	for _, id := range entryIDs {
+		existing, exists := g.entries[id]
+		if exists && existing.Owner != key.owner {
+			taken = append(taken, id)
+			continue
+		}
+		if !exists || existing.HostID != key.hostID {
+			g.entries[id] = entryBinding{
+				HostID:    key.hostID,
+				Owner:     key.owner,
+				UpdatedAt: nowMs,
+			}
+			changed = true
+		}
+		routed = append(routed, id)
+	}
+
+	if changed {
+		_ = g.saveEntriesLocked()
+	}
+	return routed, taken
+}
+
+// ServeHook handles POST|PUT|PATCH /hooks/<entryId>.
+func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID string) {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"}, map[string]string{
+			"Allow": "POST, PUT, PATCH",
+		})
+		return
+	}
+
+	if !entryIDPattern.MatchString(entryID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_entry"}, nil)
+		return
+	}
+
+	now := g.now()
+	ip := g.address(r)
+	if !g.limiter.take("wh-ip:"+ip, g.ipPerMinute, now) ||
+		!g.limiter.take("wh-entry:"+entryID, g.entryPerMinute, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"}, map[string]string{
+			"Retry-After": retryAfterSeconds,
+		})
+		return
+	}
+
+	query := r.URL.RawQuery
+	if len(query) > MaxQueryBytes {
+		writeJSON(w, http.StatusRequestURITooLong, map[string]string{"error": "uri_too_long"}, nil)
+		return
+	}
+
+	if r.ContentLength > MaxBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload_too_large"}, nil)
+		return
+	}
+	receivedAt := now.UnixMilli()
+	body, ok := readBoundedBody(r.Body, MaxBodyBytes)
+	if !ok {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload_too_large"}, nil)
+		return
+	}
+
+	g.mu.Lock()
+	binding, exists := g.entries[entryID]
+	g.mu.Unlock()
+	if !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_entry"}, nil)
+		return
+	}
+
+	deliveryID := newDeliveryID()
+	deadline := now.Add(g.ackTimeout)
+	target := hostKey{owner: binding.Owner, hostID: binding.HostID}
+
+	session := g.waitForHost(r.Context(), target, deadline)
+	if session == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      "offline",
+			"deliveryId": deliveryID,
+		}, nil)
+		return
+	}
+
+	ackCh := session.registerPending(deliveryID)
+	defer session.clearPending(deliveryID)
+
+	payload := map[string]any{
+		"type":       "webhook",
+		"deliveryId": deliveryID,
+		"entryId":    entryID,
+		"method":     r.Method,
+		"headers":    pickWebhookHeaders(r.Header),
+		"bodyBase64": base64.StdEncoding.EncodeToString(body),
+		"receivedAt": receivedAt,
+	}
+	if query != "" {
+		payload["query"] = query
+	}
+
+	sendCtx, sendCancel := context.WithDeadline(r.Context(), deadline)
+	sendErr := session.writeJSON(sendCtx, payload)
+	sendCancel()
+	if sendErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      "offline",
+			"deliveryId": deliveryID,
+		}, nil)
+		return
+	}
+
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		remaining = 0
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+
+	var result webhookAckResult
+	select {
+	case result = <-ackCh:
+	case <-timer.C:
+		result = webhookAckResult{status: "timeout"}
+	case <-r.Context().Done():
+		result = webhookAckResult{status: "timeout"}
+	}
+
+	switch result.status {
+	case "accepted":
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":         true,
+			"deliveryId": deliveryID,
+		}, nil)
+	case "invalid_signature":
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":      "invalid_signature",
+			"deliveryId": deliveryID,
+		}, nil)
+	case "rate_limited":
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":      "rate_limited",
+			"deliveryId": deliveryID,
+		}, map[string]string{"Retry-After": retryAfterSeconds})
+	case "rejected":
+		resp := map[string]any{
+			"error":      "rejected",
+			"deliveryId": deliveryID,
+		}
+		if result.reason != "" {
+			resp["reason"] = result.reason
+		}
+		writeJSON(w, http.StatusConflict, resp, nil)
+	case "offline":
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      "offline",
+			"deliveryId": deliveryID,
+		}, nil)
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      "timeout",
+			"deliveryId": deliveryID,
+		}, nil)
+	}
+}
+
+func (g *Gateway) waitForHost(ctx context.Context, key hostKey, deadline time.Time) *hostSession {
+	g.mu.Lock()
+	if s := g.hosts[key]; s != nil {
+		g.mu.Unlock()
+		return s
+	}
+	discAt, recentlyDisc := g.disconnected[key]
+	if !recentlyDisc {
+		g.mu.Unlock()
+		return nil
+	}
+	graceEnds := discAt.Add(g.gracePeriod)
+	now := g.now()
+	if !graceEnds.After(now) {
+		delete(g.disconnected, key)
+		g.mu.Unlock()
+		return nil
+	}
+	waitUntil := graceEnds
+	if deadline.Before(waitUntil) {
+		waitUntil = deadline
+	}
+	ch := make(chan struct{})
+	if g.waiters[key] == nil {
+		g.waiters[key] = map[chan struct{}]struct{}{}
+	}
+	g.waiters[key][ch] = struct{}{}
+	g.mu.Unlock()
+
+	waitDur := waitUntil.Sub(now)
+	if waitDur <= 0 {
+		waitDur = time.Millisecond
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	g.mu.Lock()
+	if set := g.waiters[key]; set != nil {
+		delete(set, ch)
+		if len(set) == 0 {
+			delete(g.waiters, key)
+		}
+	}
+	s := g.hosts[key]
+	g.mu.Unlock()
+	return s
+}
+
+// RevokeStale disconnects any host socket whose authentication identity has been revoked (e.g. key reset).
+func (g *Gateway) RevokeStale() {
+	g.mu.Lock()
+	var stale []*hostSession
+	for _, s := range g.hosts {
+		if g.auth.IsStale(s.identity) {
+			stale = append(stale, s)
+		}
+	}
+	g.mu.Unlock()
+	for _, s := range stale {
+		go func(c *websocket.Conn) {
+			_ = c.Close(websocket.StatusCode(CloseUnauthorized), "revoked")
+			_ = c.CloseNow()
+		}(s.conn)
+		s.cancel()
+	}
+}
+
+// Close shuts down the gateway, disconnecting all hosts and waking any pending waiters.
+func (g *Gateway) Close() {
+	g.mu.Lock()
+	g.closed = true
+	sessions := make([]*hostSession, 0, len(g.hosts))
+	for _, s := range g.hosts {
+		sessions = append(sessions, s)
+	}
+	waiters := g.waiters
+	g.waiters = map[hostKey]map[chan struct{}]struct{}{}
+	g.mu.Unlock()
+
+	for _, set := range waiters {
+		for ch := range set {
+			close(ch)
+		}
+	}
+	for _, s := range sessions {
+		s.failAllPending("offline")
+		_ = s.conn.CloseNow()
+		s.cancel()
+	}
+}
+
+// Handles reports whether path belongs to the webhook gateway.
+func Handles(path string) bool {
+	return path == "/v1/host" || path == "/v1/webhooks/host" || strings.HasPrefix(path, "/hooks/")
+}
+
+// ServeHTTP dispatches /v1/host, /v1/webhooks/host, and /hooks/<entryId>.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/host" || r.URL.Path == "/v1/webhooks/host" {
+		g.ServeHostWS(w, r)
+		return
+	}
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/hooks/"); ok {
+		if rest == "" || strings.Contains(rest, "/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_entry"}, nil)
+			return
+		}
+		g.ServeHook(w, r, rest)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func isStrippedHeader(name string) bool {
+	if _, ok := strippedHeaders[name]; ok {
+		return true
+	}
+	for _, prefix := range strippedHeaderPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPriorityHeader(name string) bool {
+	if strings.HasPrefix(name, "x-kettu-") {
+		return true
+	}
+	_, ok := priorityHeaders[name]
+	return ok
+}
+
+type headerPair struct {
+	name  string
+	value string
+}
+
+func pickWebhookHeaders(headers http.Header) map[string]string {
+	var priority []headerPair
+	var extra []headerPair
+	for rawName, values := range headers {
+		name := strings.ToLower(rawName)
+		if isStrippedHeader(name) || len(values) == 0 {
+			continue
+		}
+		value := strings.Join(values, ", ")
+		if isPriorityHeader(name) {
+			priority = append(priority, headerPair{name: name, value: value})
+		} else {
+			extra = append(extra, headerPair{name: name, value: value})
+		}
+	}
+	sort.Slice(priority, func(i, j int) bool { return priority[i].name < priority[j].name })
+	sort.Slice(extra, func(i, j int) bool { return extra[i].name < extra[j].name })
+
+	out := make(map[string]string, len(priority)+len(extra))
+	count := 0
+	totalBytes := 0
+	for _, pair := range append(priority, extra...) {
+		if count >= MaxHeaders {
+			break
+		}
+		size := len(pair.name) + len(pair.value)
+		if totalBytes+size > MaxHeaderBytes {
+			continue
+		}
+		totalBytes += size
+		count++
+		out[pair.name] = pair.value
+	}
+	return out
+}
+
+func readBoundedBody(body io.ReadCloser, maxBytes int64) ([]byte, bool) {
+	if body == nil {
+		return []byte{}, true
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+func newDeliveryID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	// Format as UUID v4 so deliveryId matches /^wh_[A-Za-z0-9-]{1,64}$/ on Kettu host.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return "wh_" + string(dst[:])
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	n := 0
+	for idx := range s {
+		if n == maxLen {
+			return s[:idx]
+		}
+		n++
+	}
+	return s
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any, extra map[string]string) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	for k, v := range extra {
+		h.Set(k, v)
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}

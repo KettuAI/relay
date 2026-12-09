@@ -158,6 +158,7 @@ gets 404.
 | `relay-tokens` | The relay verifies short-lived Ed25519-signed `kr1.` relay tokens offline using configured public keys. |
 | `regions` | The relay serves a signed regional relay catalog at `GET /v1/regions`. |
 | `drain` | The relay is about to stop and tells ready hosts, and joined devices whose `connect` listed `drain`, `{"type":"drain"}`. They move elsewhere and close their sockets themselves. |
+| `webhooks` | The relay forwards inbound Bot webhook calls at `/hooks/<entryId>` to hosts connected on `/v1/host`. |
 | `web` | The relay serves the Kettu web client at its own origin, with the pairing page at `/pair`. |
 
 Multi-region deployments may also advertise `reports` for client latency reporting.
@@ -210,6 +211,32 @@ After selecting a discovered host, the client connects to `/v1/hosts/<id>/connec
 `access-key` mode, or with the same account's token in account mode) and performs a Noise_IK handshake
 with prologue `"kettu-channel/1 discover"`, followed by commit-then-reveal 6-digit code confirmation
 approved by both sides before the host adds the device.
+
+## Bot webhook forwarding (`webhooks`)
+
+When a relay advertises `webhooks` (enabled by default in Domain, Proxy, and Loopback modes), hosts
+receive external webhook calls through the relay without any Kettu cloud account:
+
+1. **Host WebSocket (`GET /v1/host?hostId=<id>`, aliased at `/v1/webhooks/host`)**:
+   - Authenticate via `Authorization: Bearer <credential>` on upgrade (access key `krk_...` in
+     access-key mode, or account token in account mode), or via a first text frame
+     `{"type":"auth","token":"<credential>"}` within 10 seconds.
+   - Server replies `{"type":"welcome","hostId":"<id>","connectedAt":<unix-ms>}`.
+   - Host registers its webhook entries with `{"type":"webhooks","entryIds":["<entryId>", ...]}` (up
+     to 100 entries, each `^[A-Za-z0-9_-]{16,64}$`); server replies
+     `{"type":"webhooks_result","entryIds":[...],"taken":[...]}`.
+   - Keepalive: host sends `{"type":"ping"}` and server answers `{"type":"pong"}`.
+2. **Public ingress (`POST | PUT | PATCH /hooks/<entryId>`)**:
+   - Body is capped at 64 KiB (`413` `payload_too_large`), query string at 4 KiB (`414` `uri_too_long`).
+   - Infrastructure/cookie/proxy headers are stripped; up to 64 headers / 8 KiB are forwarded with
+     signature, auth, and event headers prioritized.
+   - The relay forwards `{"type":"webhook","deliveryId":"wh_<uuid>","entryId":"...","method":"...","headers":{...},"query":"...","bodyBase64":"...","receivedAt":<unix-ms>}`
+     to the owning host (waiting up to the reconnect grace window if the host just disconnected) and
+     waits up to 10 seconds for `{"type":"webhook_ack","deliveryId":"...","status":"accepted"|"invalid_signature"|"rate_limited"|"rejected","reason":"..."}`.
+   - HTTP responses: `202` (`accepted`), `401` (`invalid_signature`), `404` (`unknown_entry`),
+     `405` (`method_not_allowed`), `409` (`rejected`), `429` (`rate_limited`), `503` (`offline` / `timeout`).
+   - All webhook secrets and signature checks remain strictly on the Kettu host; the relay never
+     stores secrets or request bodies.
 
 ## Signed relay tokens (`kr1.`)
 

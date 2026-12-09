@@ -237,3 +237,19 @@ func (a Admission) Verify(credential string) bool {
 	_, err := a.check(credential)
 	return err == nil
 }
+
+// VerifyWithGeneration 校验访问密钥并返回其代际号，供 Webhook 网关在密钥重置时断开旧连接。
+func (a Admission) VerifyWithGeneration(credential string) (uint64, bool) {
+	g, err := a.check(credential)
+	if err != nil {
+		return 0, false
+	}
+	return g.(grant).generation, true
+}
+
+// IsGenerationStale 判断给定的访问密钥代际是否已被重置。
+func (a Admission) IsGenerationStale(gen uint64) bool {
+	a.Store.mu.Lock()
+	defer a.Store.mu.Unlock()
+	return gen != a.Store.generation
+}

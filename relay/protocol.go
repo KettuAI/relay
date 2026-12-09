@@ -57,6 +57,8 @@ const (
 	FeatureHosts = "hosts"
 	// FeatureRelayTokens: 支持离线验签 kr1. Ed25519 中继令牌。
 	FeatureRelayTokens = "relay-tokens"
+	// FeatureWebhooks: 支持 Bot Webhook 入站转发（/v1/host 与 /hooks/<entryId>）。
+	FeatureWebhooks = "webhooks"
 )
 
 // Close codes, each with the reason clients show.

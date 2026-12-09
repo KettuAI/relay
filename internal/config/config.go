@@ -65,6 +65,15 @@ type Config struct {
 	Web bool
 	// Discovery 控制是否暴露 GET /v1/hosts 主机发现端点与 hosts feature（默认开启）。
 	Discovery bool
+	// Webhooks 控制是否启用 Bot Webhook 入站转发（/v1/host 与 /hooks/<entryId>）。
+	// Domain / Proxy / Loopback 模式默认开启，纯 IP 模式默认关闭（外部平台通常无法信任自签名证书）。
+	Webhooks bool
+	// WebhooksPerMinute 限制单个来源 IP 每分钟触发 Webhook 的次数（0 表示取默认值 60）。
+	WebhooksPerMinute int
+	// WebhookEntriesPerMinute 限制单个 Webhook 入口每分钟被触发的次数（0 表示取默认值 120）。
+	WebhookEntriesPerMinute int
+	// WebhookGrace 是主机短暂断线后的重连宽限期（0 表示取默认值 30s）。
+	WebhookGrace time.Duration
 	// TokenKeys 是通过 KETTU_RELAY_TOKEN_KEYS 或 KETTU_RELAY_TOKEN_KEYS_FILE 加载的 kr1. 公钥集。
 	TokenKeys map[string]string
 	// VerifyURL 是可选的自建账号令牌校验端点（KETTU_RELAY_VERIFY_URL）。
@@ -200,6 +209,17 @@ func Parse(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("KETTU_RELAY_DISCOVERY is on or off")
 	}
 
+	switch strings.ToLower(get("KETTU_RELAY_WEBHOOKS")) {
+	case "", "auto":
+		c.Webhooks = c.Mode != IP
+	case "on":
+		c.Webhooks = true
+	case "off":
+		c.Webhooks = false
+	default:
+		return Config{}, errors.New("KETTU_RELAY_WEBHOOKS is auto, on or off")
+	}
+
 	tokenKeysRaw := get("KETTU_RELAY_TOKEN_KEYS")
 	tokenKeysFile := get("KETTU_RELAY_TOKEN_KEYS_FILE")
 	if tokenKeysRaw != "" && tokenKeysFile != "" {
@@ -270,6 +290,18 @@ func Parse(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	c.JoinTimeout = time.Duration(seconds) * time.Second
+
+	if c.WebhooksPerMinute, err = number(get, "KETTU_RELAY_WEBHOOKS_PER_MINUTE"); err != nil {
+		return Config{}, err
+	}
+	if c.WebhookEntriesPerMinute, err = number(get, "KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE"); err != nil {
+		return Config{}, err
+	}
+	graceSeconds, err := number(get, "KETTU_RELAY_WEBHOOK_GRACE")
+	if err != nil {
+		return Config{}, err
+	}
+	c.WebhookGrace = time.Duration(graceSeconds) * time.Second
 	return c, nil
 }
 

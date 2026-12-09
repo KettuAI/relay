@@ -155,6 +155,10 @@ go run github.com/KettuAI/relay/cmd/kettu-relay@latest
 | `KETTU_RELAY_TRUSTED_PROXIES` | 在代理后面时为回环地址，否则为空 | 哪些地址和 CIDR 网段的 `X-Forwarded-For` 可信。 |
 | `KETTU_RELAY_WEB` | `on` | `off` 表示不提供网页版。 |
 | `KETTU_RELAY_DISCOVERY` | `on` | `off` 关闭 `GET /v1/hosts` 主机发现接口，且 `GET /v1` 不再宣告 `hosts`。 |
+| `KETTU_RELAY_WEBHOOKS` | `auto`（Domain / Proxy / Loopback 默认 `on`，纯 IP 默认 `off`） | `on` 或 `off` 控制是否开启 Bot Webhook 入站转发（`/v1/host` 与 `/hooks/<entryId>`）及 `webhooks` 能力位。 |
+| `KETTU_RELAY_WEBHOOKS_PER_MINUTE` | `60` | `/hooks/<entryId>` 单来源 IP 每分钟触发次数上限。 |
+| `KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE` | `120` | `/hooks/<entryId>` 单个入口每分钟触发次数上限。 |
+| `KETTU_RELAY_WEBHOOK_GRACE` | `30` | 主机短暂断线时在内存中等待其重连的宽限秒数（不落盘正文）。 |
 | `KETTU_RELAY_TOKEN_KEYS` | | JSON 对象 `{"<kid>":"<base64url Ed25519 公钥>"}`，开启账号令牌模式并支持 `kr1.` 离线验签（不可与 `KETTU_RELAY_ACCESS_KEY` 同时设置）。 |
 | `KETTU_RELAY_TOKEN_KEYS_FILE` | | 指向与 `KETTU_RELAY_TOKEN_KEYS` 同格式 JSON 文件的路径。 |
 | `KETTU_RELAY_VERIFY_URL` | | 账号令牌模式下用于在线校验非 `kr1.` 令牌的 HTTPS（或回环 HTTP）地址（格式见 [PROTOCOL.md](../PROTOCOL.md)）。 |
