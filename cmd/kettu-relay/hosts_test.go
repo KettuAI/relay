@@ -330,3 +330,161 @@ func TestDiscoveryDisabledReturns404(t *testing.T) {
 		t.Fatalf("expected 404 when discovery is off, got %d", resp.StatusCode)
 	}
 }
+
+func TestRelayRuntimeWebhooksEndToEnd(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.Parse(func(k string) string {
+		switch k {
+		case "KETTU_RELAY_DATA":
+			return dataDir
+		case "KETTU_RELAY_WEB":
+			return "off"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := accesskey.Load(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.webhooks.Close()
+	srv := httptest.NewServer(rt.handler)
+	defer srv.Close()
+
+	// GET /v1 advertises webhooks feature.
+	infoResp, err := http.Get(srv.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info relay.Info
+	_ = json.NewDecoder(infoResp.Body).Decode(&info)
+	infoResp.Body.Close()
+	if !slices.Contains(info.Features, relay.FeatureWebhooks) {
+		t.Fatalf("expected webhooks feature in %v", info.Features)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hostID := "wh-e2e-0123456789abcdef"
+	entryID := "entry_e2e_0123456789"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/host?hostId=" + hostID
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + store.Key()}},
+	})
+	if err != nil {
+		t.Fatalf("dial /v1/host: %v", err)
+	}
+	defer conn.CloseNow()
+
+	// Welcome + register entry.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	regMsg, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+	if err := conn.Write(ctx, websocket.MessageText, regMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		_, raw, rerr := conn.Read(ctx)
+		if rerr != nil {
+			return
+		}
+		var frame map[string]any
+		_ = json.Unmarshal(raw, &frame)
+		ack, _ := json.Marshal(map[string]any{
+			"type":       "webhook_ack",
+			"deliveryId": frame["deliveryId"],
+			"status":     "accepted",
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ack)
+	}()
+
+	resp, err := http.Post(srv.URL+"/hooks/"+entryID, "application/json", strings.NewReader(`{"ping":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", resp.StatusCode)
+	}
+}
+
+func TestRelayRuntimeSyncStoreEndToEnd(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.Parse(func(k string) string {
+		switch k {
+		case "KETTU_RELAY_DATA":
+			return dataDir
+		case "KETTU_RELAY_WEB":
+			return "off"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := accesskey.Load(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRelayRuntime(cfg, store, nil, "0.3.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.webhooks != nil {
+		defer rt.webhooks.Close()
+	}
+	srv := httptest.NewServer(rt.handler)
+	defer srv.Close()
+
+	// GET /v1 advertises sync feature.
+	infoResp, err := http.Get(srv.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info relay.Info
+	_ = json.NewDecoder(infoResp.Body).Decode(&info)
+	infoResp.Body.Close()
+	if !slices.Contains(info.Features, relay.FeatureSync) {
+		t.Fatalf("expected sync feature in %v", info.Features)
+	}
+
+	// Put & get ciphertext with access key.
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/sync/items/memory/global.m1", strings.NewReader("encrypted-blob"))
+	req.Header.Set("Authorization", "Bearer "+store.Key())
+	req.Header.Set("X-Sync-Schema-Version", "1")
+	req.Header.Set("X-Sync-Vault-Generation", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on sync put, got %d", resp.StatusCode)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/sync/status", nil)
+	getReq.Header.Set("Authorization", "Bearer "+store.Key())
+	statusResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]any
+	_ = json.NewDecoder(statusResp.Body).Decode(&status)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || status["enabled"] != true || int(status["itemCount"].(float64)) != 1 {
+		t.Fatalf("unexpected sync status: %d %+v", statusResp.StatusCode, status)
+	}
+}

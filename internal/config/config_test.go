@@ -194,6 +194,10 @@ func TestDiscoveryAndAccountModeConfig(t *testing.T) {
 	// 冲突或非法配置应被拒绝。
 	for _, env := range []map[string]string{
 		{"KETTU_RELAY_DISCOVERY": "maybe"},
+		{"KETTU_RELAY_WEBHOOKS": "maybe"},
+		{"KETTU_RELAY_WEBHOOKS_PER_MINUTE": "0"},
+		{"KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE": "-1"},
+		{"KETTU_RELAY_WEBHOOK_GRACE": "0"},
 		{"KETTU_RELAY_TOKEN_KEYS": "{}"},
 		{"KETTU_RELAY_TOKEN_KEYS": string(keysJSON), "KETTU_RELAY_TOKEN_KEYS_FILE": keyFile},
 		{"KETTU_RELAY_TOKEN_KEYS": string(keysJSON), "KETTU_RELAY_ACCESS_KEY": "krk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
@@ -204,6 +208,55 @@ func TestDiscoveryAndAccountModeConfig(t *testing.T) {
 	} {
 		if _, err := parse(env); err == nil {
 			t.Errorf("expected config error for %v", env)
+		}
+	}
+
+	// Webhook 默认行为：Domain/Proxy/Loopback 默认开启，IP 模式默认关闭，可显式覆盖。
+	if !def.Webhooks {
+		t.Fatalf("loopback mode should enable webhooks by default")
+	}
+	ipDef, err := parse(map[string]string{"KETTU_RELAY_IP": "203.0.113.7"})
+	if err != nil || ipDef.Webhooks {
+		t.Fatalf("ip mode should disable webhooks by default: %+v err=%v", ipDef, err)
+	}
+	ipForced, err := parse(map[string]string{"KETTU_RELAY_IP": "203.0.113.7", "KETTU_RELAY_WEBHOOKS": "on"})
+	if err != nil || !ipForced.Webhooks {
+		t.Fatalf("ip mode with KETTU_RELAY_WEBHOOKS=on should enable webhooks: %+v err=%v", ipForced, err)
+	}
+	whCustom, err := parse(map[string]string{
+		"KETTU_RELAY_WEBHOOKS":                 "on",
+		"KETTU_RELAY_WEBHOOKS_PER_MINUTE":      "90",
+		"KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE": "180",
+		"KETTU_RELAY_WEBHOOK_GRACE":            "45",
+	})
+	if err != nil || whCustom.WebhooksPerMinute != 90 || whCustom.WebhookEntriesPerMinute != 180 || whCustom.WebhookGrace != 45*time.Second {
+		t.Fatalf("custom webhook config mismatch: %+v err=%v", whCustom, err)
+	}
+
+	// E2EE 同步存储默认开启，支持配额解析与显式关闭。
+	if !def.Sync || def.SyncQuotaBytes != 0 {
+		t.Fatalf("default sync config mismatch: %+v", def)
+	}
+	syncCustom, err := parse(map[string]string{
+		"KETTU_RELAY_SYNC":           "on",
+		"KETTU_RELAY_SYNC_QUOTA":     "512MB",
+		"KETTU_RELAY_SYNC_MAX_ITEMS": "5000",
+	})
+	if err != nil || !syncCustom.Sync || syncCustom.SyncQuotaBytes != 512*1024*1024 || syncCustom.SyncMaxItems != 5000 {
+		t.Fatalf("custom sync config mismatch: %+v err=%v", syncCustom, err)
+	}
+	syncUnlimited, err := parse(map[string]string{"KETTU_RELAY_SYNC_QUOTA": "unlimited"})
+	if err != nil || syncUnlimited.SyncQuotaBytes != -1 {
+		t.Fatalf("unlimited sync quota mismatch: %+v err=%v", syncUnlimited, err)
+	}
+	for _, bad := range []map[string]string{
+		{"KETTU_RELAY_SYNC": "maybe"},
+		{"KETTU_RELAY_SYNC_QUOTA": "0"},
+		{"KETTU_RELAY_SYNC_QUOTA": "abc"},
+		{"KETTU_RELAY_SYNC_MAX_ITEMS": "0"},
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("expected sync config error for %v", bad)
 		}
 	}
 }
