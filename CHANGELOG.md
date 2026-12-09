@@ -4,6 +4,17 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-09
+
+- Adds a self-hosted Bot webhook gateway (`/v1/host` host tunnel registration and `/hooks/:entryId`
+  public ingress, announced as feature `webhooks`) wire-compatible with Kettu's official connectors
+  gateway, allowing self-hosted `kettu-relay` deployments to receive Feishu, Slack, Discord, WeCom,
+  Telegram, DingTalk, and generic webhooks directly without Kettu Cloud (#37).
+- Adds a zero-knowledge end-to-end encrypted configuration sync store (`/v1/sync/*`, announced as
+  feature `sync`) supporting all 13 E2EE sync domains, conditional `If-Match` / `If-None-Match` ETag
+  CAS updates, `vaultGeneration` resets, and 90-day tombstones so self-hosted and offline/Local Mode
+  Kettu devices can sync workspaces through their own relay (#38).
+
 ## [0.1.5] - 2026-12-08
 
 - Adds self-hosted `/v1/hosts` account-free host discovery and optional custom token authentication
