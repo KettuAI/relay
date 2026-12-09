@@ -232,4 +232,31 @@ func TestDiscoveryAndAccountModeConfig(t *testing.T) {
 	if err != nil || whCustom.WebhooksPerMinute != 90 || whCustom.WebhookEntriesPerMinute != 180 || whCustom.WebhookGrace != 45*time.Second {
 		t.Fatalf("custom webhook config mismatch: %+v err=%v", whCustom, err)
 	}
+
+	// E2EE 同步存储默认开启，支持配额解析与显式关闭。
+	if !def.Sync || def.SyncQuotaBytes != 0 {
+		t.Fatalf("default sync config mismatch: %+v", def)
+	}
+	syncCustom, err := parse(map[string]string{
+		"KETTU_RELAY_SYNC":           "on",
+		"KETTU_RELAY_SYNC_QUOTA":     "512MB",
+		"KETTU_RELAY_SYNC_MAX_ITEMS": "5000",
+	})
+	if err != nil || !syncCustom.Sync || syncCustom.SyncQuotaBytes != 512*1024*1024 || syncCustom.SyncMaxItems != 5000 {
+		t.Fatalf("custom sync config mismatch: %+v err=%v", syncCustom, err)
+	}
+	syncUnlimited, err := parse(map[string]string{"KETTU_RELAY_SYNC_QUOTA": "unlimited"})
+	if err != nil || syncUnlimited.SyncQuotaBytes != -1 {
+		t.Fatalf("unlimited sync quota mismatch: %+v err=%v", syncUnlimited, err)
+	}
+	for _, bad := range []map[string]string{
+		{"KETTU_RELAY_SYNC": "maybe"},
+		{"KETTU_RELAY_SYNC_QUOTA": "0"},
+		{"KETTU_RELAY_SYNC_QUOTA": "abc"},
+		{"KETTU_RELAY_SYNC_MAX_ITEMS": "0"},
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("expected sync config error for %v", bad)
+		}
+	}
 }

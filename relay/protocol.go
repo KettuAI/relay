@@ -59,6 +59,8 @@ const (
 	FeatureRelayTokens = "relay-tokens"
 	// FeatureWebhooks: 支持 Bot Webhook 入站转发（/v1/host 与 /hooks/<entryId>）。
 	FeatureWebhooks = "webhooks"
+	// FeatureSync: 支持零知识 E2EE 云同步密文存储（/v1/sync/*）。
+	FeatureSync = "sync"
 )
 
 // Close codes, each with the reason clients show.

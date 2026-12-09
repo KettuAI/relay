@@ -419,3 +419,72 @@ func TestRelayRuntimeWebhooksEndToEnd(t *testing.T) {
 		t.Fatalf("expected 202 Accepted, got %d", resp.StatusCode)
 	}
 }
+
+func TestRelayRuntimeSyncStoreEndToEnd(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.Parse(func(k string) string {
+		switch k {
+		case "KETTU_RELAY_DATA":
+			return dataDir
+		case "KETTU_RELAY_WEB":
+			return "off"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := accesskey.Load(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRelayRuntime(cfg, store, nil, "0.3.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.webhooks != nil {
+		defer rt.webhooks.Close()
+	}
+	srv := httptest.NewServer(rt.handler)
+	defer srv.Close()
+
+	// GET /v1 advertises sync feature.
+	infoResp, err := http.Get(srv.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info relay.Info
+	_ = json.NewDecoder(infoResp.Body).Decode(&info)
+	infoResp.Body.Close()
+	if !slices.Contains(info.Features, relay.FeatureSync) {
+		t.Fatalf("expected sync feature in %v", info.Features)
+	}
+
+	// Put & get ciphertext with access key.
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/sync/items/memory/global.m1", strings.NewReader("encrypted-blob"))
+	req.Header.Set("Authorization", "Bearer "+store.Key())
+	req.Header.Set("X-Sync-Schema-Version", "1")
+	req.Header.Set("X-Sync-Vault-Generation", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on sync put, got %d", resp.StatusCode)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/sync/status", nil)
+	getReq.Header.Set("Authorization", "Bearer "+store.Key())
+	statusResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]any
+	_ = json.NewDecoder(statusResp.Body).Decode(&status)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || status["enabled"] != true || int(status["itemCount"].(float64)) != 1 {
+		t.Fatalf("unexpected sync status: %d %+v", statusResp.StatusCode, status)
+	}
+}
