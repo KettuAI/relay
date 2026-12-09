@@ -155,6 +155,10 @@ All settings are environment variables. Set at most one of the first three, whic
 | `KETTU_RELAY_TRUSTED_PROXIES` | loopback behind a proxy, else none | Addresses and CIDR ranges whose `X-Forwarded-For` is believed. |
 | `KETTU_RELAY_WEB` | `on` | `off` stops serving the web client. |
 | `KETTU_RELAY_DISCOVERY` | `on` | `off` disables `GET /v1/hosts` host discovery and removes `hosts` from `GET /v1`. |
+| `KETTU_RELAY_WEBHOOKS` | `auto` (`on` for Domain/Proxy/Loopback, `off` for IP) | `on` or `off` toggles Bot webhook ingress (`/v1/host` and `/hooks/<entryId>`) and the `webhooks` feature. |
+| `KETTU_RELAY_WEBHOOKS_PER_MINUTE` | `60` | Per-IP per-minute rate limit for `/hooks/<entryId>`. |
+| `KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE` | `120` | Per-entry per-minute rate limit for `/hooks/<entryId>`. |
+| `KETTU_RELAY_WEBHOOK_GRACE` | `30` | Seconds to hold an inbound webhook call while a recently disconnected host reconnects. |
 | `KETTU_RELAY_TOKEN_KEYS` | | JSON object `{"<kid>":"<base64url Ed25519 public key>"}` enabling account token mode with offline `kr1.` verification (cannot be combined with `KETTU_RELAY_ACCESS_KEY`). |
 | `KETTU_RELAY_TOKEN_KEYS_FILE` | | Path to a JSON file with the same format as `KETTU_RELAY_TOKEN_KEYS`. |
 | `KETTU_RELAY_VERIFY_URL` | | HTTPS (or loopback HTTP) endpoint used to verify non-`kr1.` account tokens in account token mode (see [PROTOCOL.md](../PROTOCOL.md)). |

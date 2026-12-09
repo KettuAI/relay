@@ -312,6 +312,9 @@ func run() error {
 		go s.store.Watch(ctx, 2*time.Second, func() {
 			logf("the access key changed; computers signed in with the old one are cut off")
 			r.Revoke(rt.access.Stale)
+			if rt.webhooks != nil {
+				rt.webhooks.RevokeStale()
+			}
 		})
 	}
 
@@ -319,6 +322,13 @@ func run() error {
 		logf("host discovery: on (GET /v1/hosts)")
 	} else {
 		logf("host discovery: off (KETTU_RELAY_DISCOVERY=off)")
+	}
+	if cfg.Webhooks {
+		logf("bot webhooks: on (/v1/host, /hooks/<entryId>)")
+	} else if cfg.Mode == config.IP {
+		logf("bot webhooks: off in IP mode (set KETTU_RELAY_WEBHOOKS=on to force)")
+	} else {
+		logf("bot webhooks: off (KETTU_RELAY_WEBHOOKS=off)")
 	}
 
 	switch {
@@ -343,6 +353,9 @@ func run() error {
 	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	r.Shutdown(drain)
+	if rt.webhooks != nil {
+		rt.webhooks.Close()
+	}
 	server.Shutdown(drain)
 	if challenges != nil {
 		challenges.Shutdown(drain)
