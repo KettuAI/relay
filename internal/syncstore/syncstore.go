@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -67,7 +68,6 @@ var AllowedDomains = map[string]struct{}{
 }
 
 var (
-	itemIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 	bearerPattern = regexp.MustCompile(`(?i)^Bearer\s+(\S+)$`)
 )
 
@@ -824,8 +824,32 @@ func isValidDomain(domain string) bool {
 	return ok
 }
 
+// Item ids become blob path segments, so they must stay within common
+// filesystem limits: NAME_MAX is 255 bytes on ext4/APFS.
+const (
+	maxItemIDRunes = 128
+	maxItemIDBytes = 240
+)
+
+// isValidItemID accepts any non-empty Unicode id that is safe as a single path
+// segment: no separators, no "." or ".." (or any ".." run), no control
+// characters, within the rune and byte bounds above.
 func isValidItemID(id string) bool {
-	return itemIDPattern.MatchString(id) && id != "." && id != ".." && !strings.Contains(id, "..")
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	if len(id) > maxItemIDBytes || utf8.RuneCountInString(id) > maxItemIDRunes {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func isExpiredTombstone(item *itemEntry, nowMs int64) bool {

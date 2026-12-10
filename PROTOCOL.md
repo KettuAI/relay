@@ -254,6 +254,9 @@ clients store and pull end-to-end encrypted workspace sync blobs without any Ket
   - `PUT /v1/sync/items/<domain>/<itemId>` (`X-Sync-Schema-Version`, `X-Sync-Vault-Generation`, optional `If-Match` / `If-None-Match` / `X-Sync-Device-Id`, 2 MiB max blob)
   - `DELETE /v1/sync/items/<domain>/<itemId>` (90-day tombstone, deletes ciphertext blob immediately)
   - `POST /v1/sync/reset` (deletes all blobs, bumps `vaultGeneration`, resets revision cursor)
+- **Item ids**: 1–128 runes (at most 240 UTF-8 bytes) of any characters except `/` and `\`,
+  with no control characters; an id may not be `.` or `..` or contain `..`, since it is used
+  verbatim as a blob path segment.
 - **Allowed domains**: `settings`, `themes`, `skills`, `mcp`, `workflows`, `commands-roles`,
   `plugins`, `optional`, `memory`, `secrets`, `hosts-network`, `tasks-board`, `client-prefs`.
 - All blobs are stored opaque on disk (`0600`) under `<data_dir>/sync/`; the relay never sees
