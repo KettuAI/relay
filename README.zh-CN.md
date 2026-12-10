@@ -32,6 +32,7 @@
   <a href="https://www.kettu.sh/zh-CN/docs/">文档</a> ·
   <a href="https://kettu.sh/discord">Discord</a> ·
   <a href="https://t.me/KettuAI">Telegram 群</a> ·
+  <a href="https://www.kettu.sh/zh-CN/community/">交流群</a> ·
   <a href="./README.md">English</a>
 </p>
 
