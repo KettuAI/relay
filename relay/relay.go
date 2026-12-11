@@ -129,15 +129,18 @@ type frame struct {
 }
 
 type socket struct {
-	conn    *websocket.Conn
-	kind    kind
-	room    *room
-	out     chan frame
-	dead    chan struct{}
-	written chan struct{}
-	once    sync.Once
-	code    int
-	bytes   *atomic.Uint64
+	conn          *websocket.Conn
+	kind          kind
+	room          *room
+	out           chan frame
+	dead          chan struct{}
+	written       chan struct{}
+	once          sync.Once
+	code          int
+	bytes         *atomic.Uint64
+	writeTimeouts *atomic.Uint64
+	queueDrops    *atomic.Uint64
+	writeTimeout  time.Duration
 
 	// Guarded by Relay.mu.
 	state    state
@@ -178,16 +181,19 @@ type Relay struct {
 	opts    Options
 	limiter *limiter
 
-	mu          sync.Mutex
-	rooms       map[string]*room
-	draining    bool
-	stopped     bool
-	conns       int
-	perAddress  map[string]int
-	revoked     uint64
-	revocations []revocation
-	active      sync.WaitGroup
-	bytes       atomic.Uint64
+	mu            sync.Mutex
+	rooms         map[string]*room
+	draining      bool
+	stopped       bool
+	conns         int
+	perAddress    map[string]int
+	revoked       uint64
+	revocations   []revocation
+	active        sync.WaitGroup
+	writeTimeout  time.Duration
+	bytes         atomic.Uint64
+	writeTimeouts atomic.Uint64
+	queueDrops    atomic.Uint64
 }
 
 // New makes a relay from its options; Admission, Origin and Address are required.
@@ -346,7 +352,16 @@ func (r *Relay) serveInfo(w http.ResponseWriter, req *http.Request) {
 
 func (r *Relay) serveSocket(conn *websocket.Conn, path SocketPath, origin string) {
 	conn.SetReadLimit(MaxMessage)
-	s := &socket{conn: conn, out: make(chan frame, queueLength), dead: make(chan struct{}), written: make(chan struct{}), bytes: &r.bytes}
+	s := &socket{
+		conn:          conn,
+		out:           make(chan frame, queueLength),
+		dead:          make(chan struct{}),
+		written:       make(chan struct{}),
+		bytes:         &r.bytes,
+		writeTimeouts: &r.writeTimeouts,
+		queueDrops:    &r.queueDrops,
+		writeTimeout:  r.writeTimeout,
+	}
 
 	r.mu.Lock()
 	r.active.Add(1)
@@ -871,13 +886,21 @@ type Stats struct {
 	Pairs int
 	// Bytes are those of every message read and written since the relay was made.
 	Bytes uint64
+	// WriteTimeouts are outbound frame writes that exceeded the write deadline since the relay was made.
+	WriteTimeouts uint64
+	// QueueDrops are non-blocking sends dropped because a socket's send queue was full since the relay was made.
+	QueueDrops uint64
 }
 
 // Stats counts what the relay holds now.
 func (r *Relay) Stats() Stats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := Stats{Bytes: r.bytes.Load()}
+	st := Stats{
+		Bytes:         r.bytes.Load(),
+		WriteTimeouts: r.writeTimeouts.Load(),
+		QueueDrops:    r.queueDrops.Load(),
+	}
 	for _, rm := range r.rooms {
 		if rm.host != nil {
 			st.Hosts++
@@ -929,8 +952,12 @@ func (s *socket) trySend(typ websocket.MessageType, data []byte) {
 	default:
 	}
 	select {
+	case <-s.dead:
 	case s.out <- frame{typ: typ, data: data}:
 	default:
+		if s.queueDrops != nil {
+			s.queueDrops.Add(1)
+		}
 		s.close(CloseGoingAway)
 	}
 }
@@ -970,10 +997,21 @@ func (s *socket) write() {
 }
 
 func (s *socket) writeFrame(f frame) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	timeout := s.writeTimeout
+	if timeout <= 0 {
+		timeout = writeTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	s.bytes.Add(uint64(len(f.data)))
-	if s.conn.Write(ctx, f.typ, f.data) != nil {
+	if s.bytes != nil {
+		s.bytes.Add(uint64(len(f.data)))
+	}
+	if err := s.conn.Write(ctx, f.typ, f.data); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+			if s.writeTimeouts != nil {
+				s.writeTimeouts.Add(1)
+			}
+		}
 		s.close(CloseGoingAway)
 		s.conn.CloseNow()
 		return false
