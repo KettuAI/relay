@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -669,4 +670,367 @@ func TestRotationDuringASignIn(t *testing.T) {
 	if m := readText(t, c); m["type"] != "ready" {
 		t.Fatalf("the new key: %v", m)
 	}
+}
+
+// pipeListener serves in-memory net.Pipe connections so server writes block deterministically
+// whenever the peer stops reading, independent of OS TCP socket buffer sizes.
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		ch:     make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial(ctx context.Context) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.ch <- server:
+		return client, nil
+	case <-l.closed:
+		client.Close()
+		server.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		client.Close()
+		server.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+type pipeHarness struct {
+	t         *testing.T
+	relay     *Relay
+	ln        *pipeListener
+	transport *http.Transport
+	id        string
+}
+
+func newPipeHarness(t *testing.T, wt time.Duration) *pipeHarness {
+	t.Helper()
+	r, err := New(Options{
+		Admission:                &keyAdmission{key: "secret"},
+		Origin:                   func(req *http.Request) string { return "http://" + req.Host },
+		Address:                  func(*http.Request) string { return "test" },
+		ConnectionsPerMinute:     1000,
+		DevicesPerMinute:         1000,
+		MaxConnectionsPerAddress: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.writeTimeout = wt
+	ln := newPipeListener()
+	srv := &http.Server{Handler: r}
+	go srv.Serve(ln)
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) },
+	}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		srv.Close()
+		ln.Close()
+	})
+	pub, _, _ := ed25519.GenerateKey(nil)
+	return &pipeHarness{
+		t:         t,
+		relay:     r,
+		ln:        ln,
+		transport: transport,
+		id:        HostID(pub),
+	}
+}
+
+func (p *pipeHarness) dial(path string) *websocket.Conn {
+	p.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws://pipe"+path, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: p.transport},
+	})
+	if err != nil {
+		p.t.Fatalf("pipe dial %s: %v", path, err)
+	}
+	p.t.Cleanup(func() { c.CloseNow() })
+	return c
+}
+
+func TestStatsQueueDrops(t *testing.T) {
+	t.Run("full queue closes socket and increments once", func(t *testing.T) {
+		h := newHarness(t, Options{})
+		if got := h.relay.Stats().QueueDrops; got != 0 {
+			t.Fatalf("initial QueueDrops = %d, want 0", got)
+		}
+		s := &socket{
+			out:        make(chan frame, queueLength),
+			dead:       make(chan struct{}),
+			queueDrops: &h.relay.queueDrops,
+		}
+		for range queueLength {
+			s.trySend(websocket.MessageText, []byte(Pong))
+		}
+		if got := h.relay.Stats().QueueDrops; got != 0 {
+			t.Fatalf("QueueDrops while filling = %d, want 0", got)
+		}
+		select {
+		case <-s.dead:
+			t.Fatal("socket closed before queue overflowed")
+		default:
+		}
+
+		// Overflowing s.out triggers the default branch and closes the socket.
+		s.trySend(websocket.MessageText, []byte(Pong))
+		select {
+		case <-s.dead:
+		default:
+			t.Fatal("socket not closed on full queue")
+		}
+		if s.code != CloseGoingAway {
+			t.Fatalf("close code = %d, want %d", s.code, CloseGoingAway)
+		}
+		if got := h.relay.Stats().QueueDrops; got != 1 {
+			t.Fatalf("QueueDrops after overflow = %d, want 1", got)
+		}
+
+		// Subsequent sends on an already closed socket do not count as new drops.
+		s.trySend(websocket.MessageText, []byte(Pong))
+		if got := h.relay.Stats().QueueDrops; got != 1 {
+			t.Fatalf("QueueDrops after closed send = %d, want 1", got)
+		}
+	})
+
+	t.Run("stalled peer overflows send queue end to end", func(t *testing.T) {
+		p := newPipeHarness(t, 0)
+		c := p.dial("/v1/hosts/" + p.id)
+		// Drain the initial challenge so the writer goroutine is active and idle.
+		readText(t, c)
+
+		// Stop reading on the client so the first pong blocks writeFrame on the pipe
+		// and subsequent pings fill s.out until trySend drops and closes the socket.
+		for range queueLength + 2 {
+			if p.relay.Stats().QueueDrops >= 1 {
+				break
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := c.Write(ctx, websocket.MessageText, []byte(Ping))
+			cancel()
+			if err != nil {
+				break
+			}
+		}
+		waitFor(t, "queue drop", func() bool { return p.relay.Stats().QueueDrops == 1 })
+		if got := p.relay.Stats().WriteTimeouts; got != 0 {
+			t.Fatalf("WriteTimeouts = %d, want 0", got)
+		}
+
+		// Closing the client unblocks the stalled pipe write cleanly without timing out.
+		c.CloseNow()
+		waitFor(t, "socket cleanup", func() bool { return p.relay.Sockets() == 0 })
+		if st := p.relay.Stats(); st.QueueDrops != 1 || st.WriteTimeouts != 0 {
+			t.Fatalf("final stats = %+v, want QueueDrops=1 WriteTimeouts=0", st)
+		}
+	})
+
+	t.Run("concurrent drops and stats reads", func(t *testing.T) {
+		h := newHarness(t, Options{})
+		const n = 16
+		sockets := make([]*socket, n)
+		for i := range n {
+			s := &socket{
+				out:        make(chan frame, queueLength),
+				dead:       make(chan struct{}),
+				queueDrops: &h.relay.queueDrops,
+			}
+			for range queueLength {
+				s.out <- frame{typ: websocket.MessageText, data: []byte(Pong)}
+			}
+			sockets[i] = s
+		}
+
+		stopStats := make(chan struct{})
+		statsDone := make(chan struct{})
+		go func() {
+			defer close(statsDone)
+			for {
+				_ = h.relay.Stats()
+				select {
+				case <-stopStats:
+					return
+				default:
+				}
+			}
+		}()
+
+		var wg sync.WaitGroup
+		wg.Add(n)
+		for _, s := range sockets {
+			go func(s *socket) {
+				defer wg.Done()
+				s.trySend(websocket.MessageText, []byte(Pong))
+			}(s)
+		}
+		wg.Wait()
+		close(stopStats)
+		<-statsDone
+
+		if st := h.relay.Stats(); st.QueueDrops != n || st.WriteTimeouts != 0 {
+			t.Fatalf("stats = %+v, want QueueDrops=%d WriteTimeouts=0", st, n)
+		}
+	})
+}
+
+func TestStatsWriteTimeouts(t *testing.T) {
+	t.Run("blocked write exceeds deadline", func(t *testing.T) {
+		p := newPipeHarness(t, 40*time.Millisecond)
+		if st := p.relay.Stats(); st.WriteTimeouts != 0 || st.QueueDrops != 0 {
+			t.Fatalf("initial stats = %+v, want zero counters", st)
+		}
+		c := p.dial("/v1/hosts/" + p.id)
+		readText(t, c)
+
+		// Stop reading and trigger one outbound pong; the pipe blocks until writeTimeout expires.
+		send(t, c, websocket.MessageText, []byte(Ping))
+		waitFor(t, "write timeout", func() bool { return p.relay.Stats().WriteTimeouts == 1 })
+		waitFor(t, "socket cleanup", func() bool { return p.relay.Sockets() == 0 })
+		if st := p.relay.Stats(); st.WriteTimeouts != 1 || st.QueueDrops != 0 {
+			t.Fatalf("stats = %+v, want WriteTimeouts=1 QueueDrops=0", st)
+		}
+	})
+
+	t.Run("non-timeout write error does not increment", func(t *testing.T) {
+		h := newHarness(t, Options{})
+		ln := newPipeListener()
+		accepted := make(chan *websocket.Conn, 1)
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				c, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true})
+				if err != nil {
+					return
+				}
+				accepted <- c
+			}),
+		}
+		go srv.Serve(ln)
+		transport := &http.Transport{
+			DisableKeepAlives: true,
+			DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) },
+		}
+		t.Cleanup(func() {
+			transport.CloseIdleConnections()
+			srv.Close()
+			ln.Close()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, _, err := websocket.Dial(ctx, "ws://pipe/", &websocket.DialOptions{
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		serverConn := <-accepted
+		t.Cleanup(func() { serverConn.CloseNow() })
+		client.CloseNow()
+
+		s := &socket{
+			conn:          serverConn,
+			dead:          make(chan struct{}),
+			bytes:         &h.relay.bytes,
+			writeTimeouts: &h.relay.writeTimeouts,
+			queueDrops:    &h.relay.queueDrops,
+			writeTimeout:  2 * time.Second,
+		}
+		if s.writeFrame(frame{typ: websocket.MessageText, data: []byte(Pong)}) {
+			t.Fatal("writeFrame on closed pipe succeeded")
+		}
+		select {
+		case <-s.dead:
+		default:
+			t.Fatal("socket not closed after write error")
+		}
+		if st := h.relay.Stats(); st.WriteTimeouts != 0 || st.QueueDrops != 0 {
+			t.Fatalf("stats = %+v, want WriteTimeouts=0 QueueDrops=0", st)
+		}
+	})
+
+	t.Run("concurrent write timeouts and stats reads", func(t *testing.T) {
+		p := newPipeHarness(t, 40*time.Millisecond)
+		const n = 8
+		conns := make([]*websocket.Conn, n)
+		for i := range n {
+			c := p.dial("/v1/hosts/" + p.id)
+			readText(t, c)
+			conns[i] = c
+		}
+
+		stopStats := make(chan struct{})
+		statsDone := make(chan struct{})
+		go func() {
+			defer close(statsDone)
+			for {
+				_ = p.relay.Stats()
+				select {
+				case <-stopStats:
+					return
+				default:
+				}
+			}
+		}()
+
+		errCh := make(chan error, n)
+		var wg sync.WaitGroup
+		wg.Add(n)
+		for _, c := range conns {
+			go func(c *websocket.Conn) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := c.Write(ctx, websocket.MessageText, []byte(Ping)); err != nil {
+					errCh <- err
+				}
+			}(c)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("ping write: %v", err)
+		}
+
+		waitFor(t, "concurrent write timeouts", func() bool { return p.relay.Stats().WriteTimeouts == n })
+		waitFor(t, "concurrent sockets cleanup", func() bool { return p.relay.Sockets() == 0 })
+		close(stopStats)
+		<-statsDone
+
+		if st := p.relay.Stats(); st.WriteTimeouts != n || st.QueueDrops != 0 {
+			t.Fatalf("stats = %+v, want WriteTimeouts=%d QueueDrops=0", st, n)
+		}
+	})
 }

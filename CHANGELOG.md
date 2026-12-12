@@ -4,6 +4,15 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-13
+
+- Exposes per-relay `WriteTimeouts` and `QueueDrops` counters in `relay.Stats` so deployments and
+  monitoring tools can observe congested WebSocket clients and backpressure drops (#46).
+- Bumps the Go toolchain to `1.27.5` and updates `golang.org/x/net` (`v0.64.0`) and
+  `golang.org/x/crypto` (`v0.60.0`) for standard library and IDNA security fixes.
+- Documents nullable `maxDevices` for unlimited device quota in `PROTOCOL.md` and adds community
+  links to `README.md` / `README.zh-CN.md` (#44).
+
 ## [0.1.6] - 2026-12-09
 
 - Adds a self-hosted Bot webhook gateway (`/v1/host` host tunnel registration and `/hooks/:entryId`
