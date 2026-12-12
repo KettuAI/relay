@@ -8,6 +8,8 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 - Exposes per-relay `WriteTimeouts` and `QueueDrops` counters in `relay.Stats` so deployments and
   monitoring tools can observe congested WebSocket clients and backpressure drops (#46).
+- Bumps the Go toolchain to `1.27.5` to pick up standard library security fixes (`net/http`,
+  `encoding/json`).
 - Documents nullable `maxDevices` for unlimited device quota in `PROTOCOL.md` and adds community
   links to `README.md` / `README.zh-CN.md` (#44).
 
