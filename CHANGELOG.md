@@ -4,6 +4,12 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-13
+
+- Accepts Unicode item IDs in the zero-knowledge E2EE sync store (`/v1/sync/*`) so non-ASCII
+  collection and entity identifiers round-trip reliably (#42).
+- Updates `golang.org/x/crypto` to `v0.61.0` (#31) and `github.com/coder/websocket` to `v1.8.16` (#32).
+
 ## [0.1.7] - 2026-12-13
 
 - Exposes per-relay `WriteTimeouts` and `QueueDrops` counters in `relay.Stats` so deployments and
