@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,5 +167,68 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || int(resetOut["vaultGeneration"].(float64)) != 2 {
 		t.Fatalf("unexpected reset result: %d %+v", resp.StatusCode, resetOut)
+	}
+}
+
+func TestIsValidItemIDAcceptsUnicodeAndRejectsUnsafe(t *testing.T) {
+	cases := []struct {
+		id   string
+		want bool
+	}{
+		{"general", true},
+		{"foo.bar-1_2", true},
+		{"新功能研究", true},
+		{"记忆-中文-Entry", true},
+		{"emoji-\U0001f680", true},
+		{"", false},
+		{".", false},
+		{"..", false},
+		{"a..b", false},
+		{"a/b", false},
+		{`a\b`, false},
+		{"a\x01b", false},
+		{"a\x7fb", false},
+		{strings.Repeat("a", 129), false},      // over the rune cap
+		{strings.Repeat("中", 80) + "x", false}, // 241 bytes, over NAME_MAX margin
+		{strings.Repeat("中", 80), true},        // exactly 240 bytes, 80 runes
+	}
+	for _, tc := range cases {
+		if got := isValidItemID(tc.id); got != tc.want {
+			t.Errorf("isValidItemID(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
+func TestSyncStoreUnicodeItemIDRoundTrip(t *testing.T) {
+	store, err := New(Options{
+		Dir:        t.TempDir(),
+		Auth:       mapAuth{"krk_a": "default"},
+		QuotaBytes: 1 << 20,
+		MaxItems:   10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(store)
+	defer srv.Close()
+
+	payload := []byte("opaque-ciphertext")
+	hdrs := map[string]string{"X-Sync-Schema-Version": "1", "X-Sync-Vault-Generation": "1"}
+	resp := doReq(t, srv, http.MethodPut, "/v1/sync/items/memory/新功能研究", "krk_a", payload, hdrs)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("expected 200 on put, got %d: %s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+
+	resp = doReq(t, srv, http.MethodGet, "/v1/sync/items/memory/新功能研究", "krk_a", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on get, got %d", resp.StatusCode)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("round-trip mismatch: got %q", got)
 	}
 }
