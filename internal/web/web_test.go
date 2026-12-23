@@ -224,6 +224,13 @@ func TestServesSandboxFramesAndViewersWithIsolatedHeaders(t *testing.T) {
 		if got := resp.Header.Get("X-Frame-Options"); got != "" {
 			t.Errorf("%s: unexpected X-Frame-Options %q", tc.path, got)
 		}
+		offline := ""
+		if tc.path == "/_kettu/frame-strict" {
+			offline = "()"
+		}
+		if got := resp.Header.Get("Connection-Allowlist"); got != offline {
+			t.Errorf("%s: Connection-Allowlist %q want %q", tc.path, got, offline)
+		}
 		if got := resp.Header.Get("Permissions-Policy"); !strings.Contains(got, "camera=()") {
 			t.Errorf("%s: missing Permissions-Policy %q", tc.path, got)
 		}

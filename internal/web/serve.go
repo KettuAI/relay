@@ -51,13 +51,16 @@ const (
 type sandboxRoute struct {
 	file string
 	csp  string
+	// offline has the browser refuse the page every connection, WebRTC's and the lookup of a host
+	// name included, which no CSP covers. The web client shows a plugin's own page only behind it.
+	offline bool
 }
 
 var sandboxRoutes = map[string]sandboxRoute{
 	"_kettu/frame":             {file: "_kettu/frame.html", csp: sandboxDefaultCSP},
 	"_kettu/frame.html":        {file: "_kettu/frame.html", csp: sandboxDefaultCSP},
-	"_kettu/frame-strict":      {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP},
-	"_kettu/frame-strict.html": {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP},
+	"_kettu/frame-strict":      {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP, offline: true},
+	"_kettu/frame-strict.html": {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP, offline: true},
 	"_kettu/frame-viewer":      {file: "_kettu/frame-viewer.html", csp: sandboxViewerCSP},
 	"_kettu/frame-viewer.html": {file: "_kettu/frame-viewer.html", csp: sandboxViewerCSP},
 }
@@ -160,6 +163,9 @@ func serveSandboxFrame(w http.ResponseWriter, r *http.Request, root *os.Root, ro
 	}
 	h := w.Header()
 	h.Set("Content-Security-Policy", route.csp)
+	if route.offline {
+		h.Set("Connection-Allowlist", "()")
+	}
 	h.Set("Permissions-Policy", artifactPermissions)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")

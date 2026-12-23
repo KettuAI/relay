@@ -4,6 +4,10 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+- Serves `/_kettu/frame-strict` with `Connection-Allowlist: ()`, so the browser refuses a plugin's
+  own page every connection and host name lookup. The web client of Kettu 0.1.98 and later shows
+  such pages only behind this header, and the plugin's plain view otherwise.
+
 ## [0.1.8] - 2026-12-13
 
 - Accepts Unicode item IDs in the zero-knowledge E2EE sync store (`/v1/sync/*`) so non-ASCII
