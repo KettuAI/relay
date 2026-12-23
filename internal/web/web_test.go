@@ -177,6 +177,7 @@ func TestServesSandboxFramesAndViewersWithIsolatedHeaders(t *testing.T) {
 		entry{name: "_kettu/frame.html", body: "<!doctype html><script>1</script>"},
 		entry{name: "_kettu/frame-strict.html", body: "<!doctype html><script>2</script>"},
 		entry{name: "_kettu/frame-viewer.html", body: "<!doctype html><script>3</script>"},
+		entry{name: "_kettu/frame-plugin.html", body: "<!doctype html><script>4</script>"},
 		entry{name: "_kettu/viewer/document.js", body: "export const doc = 1"},
 		entry{name: "_kettu/viewer/chunks/chunk-abc.js", body: "export const c = 2"},
 	)
@@ -198,6 +199,7 @@ func TestServesSandboxFramesAndViewersWithIsolatedHeaders(t *testing.T) {
 		{"/_kettu/frame", true, false, "<!doctype html><script>1</script>"},
 		{"/_kettu/frame-strict", false, false, "<!doctype html><script>2</script>"},
 		{"/_kettu/frame-viewer", false, true, "<!doctype html><script>3</script>"},
+		{"/_kettu/frame-plugin", false, false, "<!doctype html><script>4</script>"},
 	} {
 		resp, err := http.Get(server.URL + tc.path)
 		if err != nil {
@@ -225,7 +227,7 @@ func TestServesSandboxFramesAndViewersWithIsolatedHeaders(t *testing.T) {
 			t.Errorf("%s: unexpected X-Frame-Options %q", tc.path, got)
 		}
 		offline := ""
-		if tc.path == "/_kettu/frame-strict" {
+		if tc.path == "/_kettu/frame-plugin" {
 			offline = "()"
 		}
 		if got := resp.Header.Get("Connection-Allowlist"); got != offline {

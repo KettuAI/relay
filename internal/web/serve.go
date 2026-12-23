@@ -59,8 +59,10 @@ type sandboxRoute struct {
 var sandboxRoutes = map[string]sandboxRoute{
 	"_kettu/frame":             {file: "_kettu/frame.html", csp: sandboxDefaultCSP},
 	"_kettu/frame.html":        {file: "_kettu/frame.html", csp: sandboxDefaultCSP},
-	"_kettu/frame-strict":      {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP, offline: true},
-	"_kettu/frame-strict.html": {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP, offline: true},
+	"_kettu/frame-strict":      {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP},
+	"_kettu/frame-strict.html": {file: "_kettu/frame-strict.html", csp: sandboxStrictCSP},
+	"_kettu/frame-plugin":      {file: "_kettu/frame-plugin.html", csp: sandboxStrictCSP, offline: true},
+	"_kettu/frame-plugin.html": {file: "_kettu/frame-plugin.html", csp: sandboxStrictCSP, offline: true},
 	"_kettu/frame-viewer":      {file: "_kettu/frame-viewer.html", csp: sandboxViewerCSP},
 	"_kettu/frame-viewer.html": {file: "_kettu/frame-viewer.html", csp: sandboxViewerCSP},
 }
