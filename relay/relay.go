@@ -70,8 +70,8 @@ type Options struct {
 	// MaxConnectionsPerAddress caps the sockets one address holds at once; past it, requests are
 	// refused with 429 before the upgrade.
 	MaxConnectionsPerAddress int
-	// MaxDevicesPerHost caps the joined device sockets one host id may have at once; past it,
-	// a device's connect is closed with 4429.
+	// MaxDevicesPerHost caps the waiting and joined device sockets one host id may have at once;
+	// past it, a device's connect is closed with 4429.
 	MaxDevicesPerHost int
 	// MaxPendingDevices caps a host id's device sockets that have not joined. When it is full, a
 	// new device takes the place of the oldest one that has not even sent its connect.
@@ -191,6 +191,7 @@ type Relay struct {
 	revocations   []revocation
 	active        sync.WaitGroup
 	writeTimeout  time.Duration
+	acceptTimeout time.Duration
 	bytes         atomic.Uint64
 	writeTimeouts atomic.Uint64
 	queueDrops    atomic.Uint64
@@ -391,6 +392,11 @@ func (r *Relay) serveSocket(conn *websocket.Conn, path SocketPath, origin string
 		device := rm.waiting[path.Token]
 		if device == nil || device.ended {
 			refusal = CloseOffline
+			break
+		}
+		if r.joinedDevices(rm) >= r.opts.MaxDevicesPerHost {
+			r.end(device, CloseTooMany, CloseTooMany)
+			refusal = CloseTooMany
 			break
 		}
 		delete(rm.waiting, path.Token)
@@ -598,7 +604,7 @@ func (r *Relay) deviceMessage(s *socket, typ websocket.MessageType, data []byte)
 		r.end(s, CloseForbidden, CloseForbidden)
 		return
 	}
-	if r.joinedDevices(rm) >= r.opts.MaxDevicesPerHost {
+	if r.occupiedDevices(rm) >= r.opts.MaxDevicesPerHost {
 		r.end(s, CloseTooMany, CloseTooMany)
 		return
 	}
@@ -631,15 +637,30 @@ func (r *Relay) deviceMessage(s *socket, typ websocket.MessageType, data []byte)
 		r.end(s, CloseOffline, CloseOffline)
 		return
 	}
-	if r.joinedDevices(rm) >= r.opts.MaxDevicesPerHost {
+	if r.occupiedDevices(rm) >= r.opts.MaxDevicesPerHost {
 		r.end(s, CloseTooMany, CloseTooMany)
 		return
 	}
 	token := NewToken()
 	s.state, s.token, s.grant, s.own, s.via, s.features = waiting, token, grant, own, host, connect.Features
 	rm.waiting[token] = s
-	r.deadline(s, AcceptTimeout, CloseOffline)
+	acceptTimeout := r.acceptTimeout
+	if acceptTimeout <= 0 {
+		acceptTimeout = AcceptTimeout
+	}
+	r.deadline(s, acceptTimeout, CloseOffline)
 	host.trySend(websocket.MessageText, incomingMessage(token))
+}
+
+// occupiedDevices counts devices that hold or have reserved a slot on rm (joined or waiting).
+func (r *Relay) occupiedDevices(rm *room) int {
+	n := 0
+	for d := range rm.devices {
+		if d.state == joined || d.state == waiting {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *Relay) joinedDevices(rm *room) int {
