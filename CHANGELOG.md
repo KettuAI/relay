@@ -4,6 +4,22 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-25
+
+- Counts waiting devices alongside joined devices when enforcing `MaxDevicesPerHost` and re-checks
+  the joined count on token accept, releasing waiting slots on disconnect, timeout, revocation, or
+  host replacement while leaving host reconnects at cap unaffected (#62, #66, thanks @qq01-hub).
+- Separates the webhook host reconnect grace window (`KETTU_RELAY_WEBHOOK_GRACE`) from the
+  per-delivery ack timeout, aborts promptly on caller cancellation in both phases, and caps
+  concurrent reconnect waiters per host and globally (#63, #66, thanks @qq01-hub).
+- Rejects non-UTF-8 item IDs in the zero-knowledge E2EE sync store (`/v1/sync/*`) with
+  `400 invalid_request` and documents the UTF-8 requirement in `PROTOCOL.md`, while preserving
+  loading of existing legacy indexes (#64, #67, thanks @qq01-hub).
+- Runs relay drain concurrently with HTTP and ACME server shutdown using independent deadlines
+  bounded within standard container stop timeouts, drains offline webhook reconnect waiters
+  immediately (`503 offline`) while keeping active webhook sessions open until HTTP shutdown
+  completes, and logs HTTP shutdown errors (#65, #67, thanks @qq01-hub).
+
 ## [0.1.9] - 2026-12-23
 
 - Serves `/_kettu/frame-plugin`, the address a plugin's own page is shown at, with
