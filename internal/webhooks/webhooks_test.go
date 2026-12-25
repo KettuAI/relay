@@ -763,3 +763,90 @@ func TestWebhookGracePeriodSeparateFromAckTimeout(t *testing.T) {
 		waitForCount(0)
 	})
 }
+
+func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{
+		Auth:        auth,
+		AckTimeout:  2 * time.Second,
+		GracePeriod: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	onlineEntry := "entry_drain_online_1234"
+	offlineEntry := "entry_drain_offline_123"
+	onlineConn := dialWebhookHost(t, srv, "/v1/host", "wh-drain-online", "krk_1")
+	_ = readJSON(t, ctx, onlineConn)
+	writeJSONFrame(t, ctx, onlineConn, map[string]any{"type": "webhooks", "entryIds": []string{onlineEntry}})
+	_ = readJSON(t, ctx, onlineConn)
+
+	offlineConn := dialWebhookHost(t, srv, "/v1/host", "wh-drain-offline", "krk_1")
+	_ = readJSON(t, ctx, offlineConn)
+	writeJSONFrame(t, ctx, offlineConn, map[string]any{"type": "webhooks", "entryIds": []string{offlineEntry}})
+	_ = readJSON(t, ctx, offlineConn)
+	_ = offlineConn.Close(websocket.StatusNormalClosure, "bye")
+	time.Sleep(40 * time.Millisecond)
+
+	offlineDone := make(chan int, 1)
+	go func() {
+		r, err := http.Post(srv.URL+"/hooks/"+offlineEntry, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			offlineDone <- 0
+			return
+		}
+		defer r.Body.Close()
+		offlineDone <- r.StatusCode
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	gw.Drain()
+
+	// Offline waiter wakes up immediately with 503.
+	select {
+	case code := <-offlineDone:
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("offline waiter status = %d, want 503", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("offline waiter did not wake up on Drain")
+	}
+
+	// New host upgrades are rejected with 503 shutting_down.
+	resp, err := http.Get(srv.URL + "/v1/host?hostId=wh-drain-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("new host during Drain: status = %d, want 503", resp.StatusCode)
+	}
+
+	// Already-connected host still completes webhook forwarding until Close is called.
+	onlineDone := make(chan int, 1)
+	go func() {
+		r, err := http.Post(srv.URL+"/hooks/"+onlineEntry, "application/json", strings.NewReader(`{"ok":1}`))
+		if err != nil {
+			onlineDone <- 0
+			return
+		}
+		defer r.Body.Close()
+		onlineDone <- r.StatusCode
+	}()
+	msg := readJSON(t, ctx, onlineConn)
+	writeJSONFrame(t, ctx, onlineConn, map[string]any{
+		"type":       "webhook_ack",
+		"deliveryId": msg["deliveryId"],
+		"status":     "accepted",
+	})
+	if code := <-onlineDone; code != http.StatusAccepted {
+		t.Fatalf("online host during Drain: status = %d, want 202", code)
+	}
+}

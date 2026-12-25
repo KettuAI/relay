@@ -296,6 +296,7 @@ type Gateway struct {
 	limiter *minuteLimiter
 
 	mu           sync.Mutex
+	draining     bool
 	closed       bool
 	hosts        map[hostKey]*hostSession
 	disconnected map[hostKey]time.Time
@@ -461,9 +462,9 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	g.mu.Lock()
-	closed := g.closed
+	stopping := g.closed || g.draining
 	g.mu.Unlock()
-	if closed {
+	if stopping {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "shutting_down"}, nil)
 		return
 	}
@@ -602,7 +603,7 @@ func (g *Gateway) keepaliveLoop(ctx context.Context, session *hostSession) {
 
 func (g *Gateway) attachSession(session *hostSession) bool {
 	g.mu.Lock()
-	if g.closed {
+	if g.closed || g.draining {
 		g.mu.Unlock()
 		return false
 	}
@@ -918,6 +919,10 @@ func (g *Gateway) waitForHost(ctx context.Context, key hostKey) *hostSession {
 		g.mu.Unlock()
 		return s
 	}
+	if g.draining {
+		g.mu.Unlock()
+		return nil
+	}
 	discAt, recentlyDisc := g.disconnected[key]
 	if !recentlyDisc {
 		g.mu.Unlock()
@@ -996,9 +1001,27 @@ func (g *Gateway) RevokeStale() {
 	}
 }
 
+// Drain stops accepting new host connections and wakes any webhook callers waiting for a
+// disconnected host to reconnect, while keeping already-connected host sessions open so
+// in-flight acknowledgments can finish during HTTP shutdown.
+func (g *Gateway) Drain() {
+	g.mu.Lock()
+	g.draining = true
+	waiters := g.waiters
+	g.waiters = map[hostKey]map[chan struct{}]struct{}{}
+	g.mu.Unlock()
+
+	for _, set := range waiters {
+		for ch := range set {
+			close(ch)
+		}
+	}
+}
+
 // Close shuts down the gateway, disconnecting all hosts and waking any pending waiters.
 func (g *Gateway) Close() {
 	g.mu.Lock()
+	g.draining = true
 	g.closed = true
 	sessions := make([]*hostSession, 0, len(g.hosts))
 	for _, s := range g.hosts {

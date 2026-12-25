@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -188,6 +191,8 @@ func TestIsValidItemIDAcceptsUnicodeAndRejectsUnsafe(t *testing.T) {
 		{`a\b`, false},
 		{"a\x01b", false},
 		{"a\x7fb", false},
+		{"bad\xffid", false},
+		{"\x80", false},
 		{strings.Repeat("a", 129), false},      // over the rune cap
 		{strings.Repeat("中", 80) + "x", false}, // 241 bytes, over NAME_MAX margin
 		{strings.Repeat("中", 80), true},        // exactly 240 bytes, 80 runes
@@ -230,5 +235,119 @@ func TestSyncStoreUnicodeItemIDRoundTrip(t *testing.T) {
 	resp.Body.Close()
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("round-trip mismatch: got %q", got)
+	}
+}
+
+func TestSyncStoreRejectsInvalidUTF8ItemID(t *testing.T) {
+	store, err := New(Options{
+		Dir:        t.TempDir(),
+		Auth:       mapAuth{"krk_a": "default"},
+		QuotaBytes: 1 << 20,
+		MaxItems:   10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(store)
+	defer srv.Close()
+
+	badPath := "/v1/sync/items/memory/" + url.PathEscape("bad\xffid")
+	hdrs := map[string]string{
+		"X-Sync-Schema-Version":   "1",
+		"X-Sync-Vault-Generation": "1",
+	}
+
+	for _, method := range []string{http.MethodPut, http.MethodGet, http.MethodDelete} {
+		var body []byte
+		var reqHdrs map[string]string
+		if method == http.MethodPut {
+			body = []byte("opaque")
+			reqHdrs = hdrs
+		}
+		resp := doReq(t, srv, method, badPath, "krk_a", body, reqHdrs)
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || out["error"] != "invalid_request" {
+			t.Fatalf("%s invalid UTF-8 itemId: got %d %v, want 400 invalid_request", method, resp.StatusCode, out)
+		}
+	}
+}
+
+func TestSyncStoreLoadsLegacyIndexWithInvalidItemEntry(t *testing.T) {
+	dir := t.TempDir()
+	auth := mapAuth{"krk_a": "default"}
+
+	// Seed a valid item first, then inject a legacy entry into index.json as older versions wrote it.
+	store1, err := New(Options{Dir: dir, Auth: auth, QuotaBytes: 1 << 20, MaxItems: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := httptest.NewServer(store1)
+	payload := []byte("valid-ciphertext")
+	resp := doReq(t, srv1, http.MethodPut, "/v1/sync/items/memory/good-id", "krk_a", payload, map[string]string{
+		"X-Sync-Schema-Version":   "1",
+		"X-Sync-Vault-Generation": "1",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed put status = %d", resp.StatusCode)
+	}
+	srv1.Close()
+
+	idxPath := filepath.Join(dir, "default", "index.json")
+	raw, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	items := doc["items"].(map[string]any)
+	items["memory\x00bad\ufffdid"] = map[string]any{
+		"domain":        "memory",
+		"itemId":        "bad\ufffdid",
+		"schemaVersion": 1,
+		"etag":          "legacyetag",
+		"revision":      2,
+		"sizeBytes":     4,
+		"updatedAt":     1,
+		"blobPath":      "blobs/1/memory/bad\ufffdid/legacyetag",
+	}
+	doc["nextRevision"] = 2
+	patched, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idxPath, patched, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reloading a store with the legacy entry must succeed without error and keep valid items working.
+	store2, err := New(Options{Dir: dir, Auth: auth, QuotaBytes: 1 << 20, MaxItems: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := httptest.NewServer(store2)
+	defer srv2.Close()
+
+	resp = doReq(t, srv2, http.MethodGet, "/v1/sync/status", "krk_a", nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status after reload = %d, want 200", resp.StatusCode)
+	}
+
+	resp = doReq(t, srv2, http.MethodGet, "/v1/sync/items", "krk_a", nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list after reload = %d, want 200", resp.StatusCode)
+	}
+
+	resp = doReq(t, srv2, http.MethodGet, "/v1/sync/items/memory/good-id", "krk_a", nil, nil)
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("valid item after reload: status=%d body=%q", resp.StatusCode, got)
 	}
 }
