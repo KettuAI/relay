@@ -1034,3 +1034,297 @@ func TestStatsWriteTimeouts(t *testing.T) {
 		}
 	})
 }
+
+func TestMaxDevicesPerHostCountsWaitingDevices(t *testing.T) {
+	t.Run("waiting devices occupy slots at connect", func(t *testing.T) {
+		const cap = 4
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        cap,
+			MaxPendingDevices:        16,
+		})
+		host := h.ready()
+
+		for range cap - 1 {
+			_, accept := h.join(host, map[string]any{"type": "connect"})
+			live(t, accept)
+		}
+
+		// One waiting device fills the remaining slot.
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, waitingDev, map[string]any{"type": "connect"})
+		incoming := readText(t, host)
+		if incoming["type"] != "incoming" || !IsToken(incoming["token"]) {
+			t.Fatalf("expected incoming for last slot, got %v", incoming)
+		}
+
+		// A further connect must be refused with 4429 while that slot is held by a waiting device.
+		over := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, over, map[string]any{"type": "connect"})
+		expectClose(t, over, CloseTooMany)
+
+		// Accepting the waiting device succeeds and reaches the exact cap.
+		accept := h.dial("/v1/hosts/" + h.id + "/accept/" + incoming["token"])
+		if m := readText(t, waitingDev); m["type"] != "joined" {
+			t.Fatalf("waiting device not joined: %v", m)
+		}
+		live(t, accept)
+		if st := h.relay.Stats(); st.Pairs != cap || st.Devices != cap {
+			t.Fatalf("stats = %+v, want Pairs=%d Devices=%d", st, cap, cap)
+		}
+	})
+
+	t.Run("waiting device disconnect frees slot", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        2,
+			MaxPendingDevices:        8,
+		})
+		host := h.ready()
+		_, accept1 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept1)
+
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, waitingDev, map[string]any{"type": "connect"})
+		readText(t, host)
+
+		over := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, over, map[string]any{"type": "connect"})
+		expectClose(t, over, CloseTooMany)
+
+		// Closing the waiting device frees its slot immediately.
+		waitingDev.Close(websocket.StatusNormalClosure, "")
+		waitFor(t, "waiting device removed", func() bool { return h.relay.Stats().Devices == 1 })
+
+		_, accept2 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept2)
+		if st := h.relay.Stats(); st.Pairs != 2 {
+			t.Fatalf("Pairs = %d, want 2", st.Pairs)
+		}
+	})
+
+	t.Run("host replacement frees old waiting devices and allows reconnect", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        2,
+			MaxPendingDevices:        8,
+		})
+		firstHost := h.ready()
+		dev1, accept1 := h.join(firstHost, map[string]any{"type": "connect"})
+		live(t, accept1)
+
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, waitingDev, map[string]any{"type": "connect"})
+		readText(t, firstHost)
+
+		// Replacing the host closes its waiting devices and releases their slots while keeping joined pairs.
+		secondHost := h.ready()
+		if m := readText(t, firstHost); m["type"] != "replaced" {
+			t.Fatalf("expected replaced, got %v", m)
+		}
+		expectClose(t, firstHost, CloseReplaced)
+		expectClose(t, waitingDev, CloseOffline)
+		waitFor(t, "replaced waiting slot freed", func() bool { return h.relay.Stats().Devices == 1 })
+
+		// Existing joined pair still works.
+		send(t, dev1, websocket.MessageBinary, []byte{42})
+		if _, got, err := read(t, accept1); err != nil || !bytes.Equal(got, []byte{42}) {
+			t.Fatalf("joined pair failed after host replacement: %v", err)
+		}
+
+		// A new device can connect through the replacement host using the freed slot.
+		_, accept2 := h.join(secondHost, map[string]any{"type": "connect"})
+		live(t, accept2)
+		if st := h.relay.Stats(); st.Pairs != 2 {
+			t.Fatalf("Pairs = %d, want 2", st.Pairs)
+		}
+	})
+
+	t.Run("concurrent connects respect cap", func(t *testing.T) {
+		const cap = 4
+		const racers = 8
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        cap,
+			MaxPendingDevices:        16,
+		})
+		host := h.ready()
+		for range cap - 1 {
+			_, accept := h.join(host, map[string]any{"type": "connect"})
+			live(t, accept)
+		}
+
+		conns := make([]*websocket.Conn, racers)
+		for i := range racers {
+			conns[i] = h.dial("/v1/hosts/" + h.id + "/connect")
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, c := range conns {
+			wg.Add(1)
+			go func(c *websocket.Conn) {
+				defer wg.Done()
+				<-start
+				sendJSON(t, c, map[string]any{"type": "connect"})
+			}(c)
+		}
+		close(start)
+		wg.Wait()
+
+		incoming := readText(t, host)
+		if incoming["type"] != "incoming" || !IsToken(incoming["token"]) {
+			t.Fatalf("expected one incoming, got %v", incoming)
+		}
+		accept := h.dial("/v1/hosts/" + h.id + "/accept/" + incoming["token"])
+		live(t, accept)
+
+		joinedCount := 0
+		tooManyCount := 0
+		for _, c := range conns {
+			typ, data, err := read(t, c)
+			if err == nil {
+				if typ == websocket.MessageText && strings.Contains(string(data), `"joined"`) {
+					joinedCount++
+					continue
+				}
+				t.Fatalf("unexpected message: %s", data)
+			}
+			if got := int(websocket.CloseStatus(err)); got == CloseTooMany {
+				tooManyCount++
+			} else {
+				t.Fatalf("unexpected close status %d (%v)", got, err)
+			}
+		}
+		if joinedCount != 1 || tooManyCount != racers-1 {
+			t.Fatalf("joined=%d tooMany=%d, want 1 and %d", joinedCount, tooManyCount, racers-1)
+		}
+		if st := h.relay.Stats(); st.Pairs != cap || st.Devices != cap {
+			t.Fatalf("stats = %+v, want Pairs=%d Devices=%d", st, cap, cap)
+		}
+	})
+
+	t.Run("waiting device accept timeout frees slot", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        2,
+			MaxPendingDevices:        8,
+		})
+		h.relay.acceptTimeout = 80 * time.Millisecond
+		host := h.ready()
+		_, accept1 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept1)
+
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, waitingDev, map[string]any{"type": "connect"})
+		readText(t, host)
+
+		over := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, over, map[string]any{"type": "connect"})
+		expectClose(t, over, CloseTooMany)
+
+		// Host never accepts; once acceptTimeout elapses, waitingDev closes with 4404 and frees its slot.
+		expectClose(t, waitingDev, CloseOffline)
+		waitFor(t, "timed-out waiting slot freed", func() bool { return h.relay.Stats().Devices == 1 })
+
+		_, accept2 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept2)
+		if st := h.relay.Stats(); st.Pairs != 2 {
+			t.Fatalf("Pairs = %d, want 2", st.Pairs)
+		}
+	})
+
+	t.Run("revoked waiting device frees slot and full cap allows host reconnect", func(t *testing.T) {
+		admission := &keyAdmission{key: "secret"}
+		h := newHarness(t, Options{
+			Admission:                admission,
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        2,
+			MaxPendingDevices:        8,
+		})
+		host := h.ready()
+		_, accept1 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept1)
+
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, waitingDev, map[string]any{"type": "connect"})
+		readText(t, host)
+
+		// Rotate key and revoke old grant: host and waiting device close, slots are released.
+		admission.mu.Lock()
+		admission.key = "next"
+		admission.mu.Unlock()
+		h.relay.Revoke(func(g Grant) bool { return g == keyGrant("secret") })
+		expectClose(t, host, CloseUnauthorized)
+		expectClose(t, waitingDev, CloseForbidden)
+		waitFor(t, "revoked slots freed", func() bool { return h.relay.Stats().Devices == 0 })
+
+		// New host connects and fills both slots; a subsequent legitimate host reconnect still succeeds.
+		host2 := h.signIn("next")
+		if m := readText(t, host2); m["type"] != "ready" {
+			t.Fatalf("host2 not ready: %v", m)
+		}
+		_, a1 := h.join(host2, map[string]any{"type": "connect"})
+		live(t, a1)
+		_, a2 := h.join(host2, map[string]any{"type": "connect"})
+		live(t, a2)
+
+		host3 := h.signIn("next")
+		if m := readText(t, host3); m["type"] != "ready" {
+			t.Fatalf("host3 not ready at full device cap: %v", m)
+		}
+		expectClose(t, host2, CloseReplaced)
+	})
+
+	t.Run("accept refuses when joined already at cap", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        1,
+			MaxPendingDevices:        8,
+		})
+		host := h.ready()
+		_, accept1 := h.join(host, map[string]any{"type": "connect"})
+		live(t, accept1)
+
+		// Register a waiting device directly under the lock to exercise the defensive accept check.
+		waitingDev := h.dial("/v1/hosts/" + h.id + "/connect")
+		waitFor(t, "opened device registered", func() bool {
+			h.relay.mu.Lock()
+			defer h.relay.mu.Unlock()
+			rm := h.relay.rooms[h.id]
+			return rm != nil && len(rm.devices) == 2
+		})
+		token := NewToken()
+		h.relay.mu.Lock()
+		rm := h.relay.rooms[h.id]
+		for d := range rm.devices {
+			if d.state == opened {
+				d.state = waiting
+				d.token = token
+				rm.waiting[token] = d
+				break
+			}
+		}
+		h.relay.mu.Unlock()
+
+		accept2 := h.dial("/v1/hosts/" + h.id + "/accept/" + token)
+		expectClose(t, accept2, CloseTooMany)
+		expectClose(t, waitingDev, CloseTooMany)
+		if st := h.relay.Stats(); st.Pairs != 1 || st.Devices != 1 {
+			t.Fatalf("stats = %+v, want Pairs=1 Devices=1", st)
+		}
+	})
+}
