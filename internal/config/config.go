@@ -300,11 +300,9 @@ func Parse(getenv func(string) string) (Config, error) {
 	if c.MaxPendingDevices, err = number(get, "KETTU_RELAY_MAX_PENDING_DEVICES"); err != nil {
 		return Config{}, err
 	}
-	seconds, err := number(get, "KETTU_RELAY_JOIN_TIMEOUT")
-	if err != nil {
+	if c.JoinTimeout, err = seconds(get, "KETTU_RELAY_JOIN_TIMEOUT"); err != nil {
 		return Config{}, err
 	}
-	c.JoinTimeout = time.Duration(seconds) * time.Second
 
 	if c.WebhooksPerMinute, err = number(get, "KETTU_RELAY_WEBHOOKS_PER_MINUTE"); err != nil {
 		return Config{}, err
@@ -312,11 +310,9 @@ func Parse(getenv func(string) string) (Config, error) {
 	if c.WebhookEntriesPerMinute, err = number(get, "KETTU_RELAY_WEBHOOK_ENTRY_PER_MINUTE"); err != nil {
 		return Config{}, err
 	}
-	graceSeconds, err := number(get, "KETTU_RELAY_WEBHOOK_GRACE")
-	if err != nil {
+	if c.WebhookGrace, err = seconds(get, "KETTU_RELAY_WEBHOOK_GRACE"); err != nil {
 		return Config{}, err
 	}
-	c.WebhookGrace = time.Duration(graceSeconds) * time.Second
 
 	if c.SyncQuotaBytes, err = parseQuotaBytes(get("KETTU_RELAY_SYNC_QUOTA")); err != nil {
 		return Config{}, err
@@ -333,10 +329,29 @@ func number(get func(string) string, name string) (int, error) {
 		return 0, nil
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("%s is a positive number", name)
+	if err != nil || n <= 0 || n > 1<<31-1 {
+		return 0, fmt.Errorf("%s is a positive number up to %d", name, 1<<31-1)
 	}
 	return n, nil
+}
+
+// maxDurationSeconds is the largest whole number of seconds that fits in a
+// time.Duration without overflowing.
+const maxDurationSeconds = int64(1<<63-1) / int64(time.Second)
+
+// seconds reads a positive whole number of seconds. Values too large for a
+// time.Duration are rejected instead of overflowing into a negative duration
+// that callers would silently treat as "not set".
+func seconds(get func(string) string, name string) (time.Duration, error) {
+	v := get(name)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 || n > maxDurationSeconds {
+		return 0, fmt.Errorf("%s is a positive number of seconds up to %d", name, maxDurationSeconds)
+	}
+	return time.Duration(n) * time.Second, nil
 }
 
 // parseQuotaBytes 解析 KETTU_RELAY_SYNC_QUOTA（支持纯字节数、KB/MB/GB/TB 后缀或 unlimited）。

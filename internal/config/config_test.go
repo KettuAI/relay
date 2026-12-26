@@ -260,3 +260,32 @@ func TestDiscoveryAndAccountModeConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDurationSecondsOverflowRefused(t *testing.T) {
+	for _, name := range []string{"KETTU_RELAY_JOIN_TIMEOUT", "KETTU_RELAY_WEBHOOK_GRACE"} {
+		// One second past the largest value that fits in a time.Duration.
+		if _, err := parse(map[string]string{name: "9223372037"}); err == nil {
+			t.Errorf("%s: expected overflow error", name)
+		}
+		if _, err := parse(map[string]string{name: "10000000000"}); err == nil {
+			t.Errorf("%s: expected overflow error for huge value", name)
+		}
+		// The boundary itself still parses to a positive duration.
+		got, err := parse(map[string]string{name: "9223372036"})
+		if err != nil {
+			t.Errorf("%s: boundary value refused: %v", name, err)
+			continue
+		}
+		d := got.JoinTimeout
+		if name == "KETTU_RELAY_WEBHOOK_GRACE" {
+			d = got.WebhookGrace
+		}
+		if d != time.Duration(maxDurationSeconds)*time.Second {
+			t.Errorf("%s: boundary duration = %v", name, d)
+		}
+	}
+	// Plain counts are capped too, so they cannot overflow int on any platform.
+	if _, err := parse(map[string]string{"KETTU_RELAY_MAX_CONNECTIONS": "2147483648"}); err == nil {
+		t.Error("expected error for count above MaxInt32")
+	}
+}
