@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -381,4 +383,357 @@ func TestRunWebUpdateOfflineAndChecksumError(t *testing.T) {
 	if err := runWebUpdate(context.Background(), cfg, m.updater(webDir), &out); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("expected checksum error, got %v", err)
 	}
+}
+
+func TestShutdownServers(t *testing.T) {
+	startLoopbackRuntime := func(t *testing.T) (*relayRuntime, *http.Server, string, string) {
+		t.Helper()
+		dataDir := t.TempDir()
+		cfg, err := config.Parse(func(k string) string {
+			switch k {
+			case "KETTU_RELAY_DATA":
+				return dataDir
+			case "KETTU_RELAY_WEB":
+				return "off"
+			case "KETTU_RELAY_WEBHOOK_GRACE":
+				return "30"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, _, err := accesskey.Load(dataDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := newRelayRuntime(cfg, store, nil, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: rt.handler}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			if rt.webhooks != nil {
+				rt.webhooks.Close()
+			}
+		})
+		return rt, srv, "http://" + ln.Addr().String(), store.Key()
+	}
+
+	dialSignedInHost := func(t *testing.T, baseURL, key string) *websocket.Conn {
+		t.Helper()
+		_, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := relay.HostID(priv.Public().(ed25519.PublicKey))
+		wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/v1/hosts/" + id
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial relay host: %v", err)
+		}
+		t.Cleanup(func() { c.CloseNow() })
+
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read challenge: %v", err)
+		}
+		var ch map[string]string
+		_ = json.Unmarshal(raw, &ch)
+		signIn, _ := json.Marshal(map[string]string{
+			"type":      "sign-in",
+			"publicKey": relay.Encode(priv.Public().(ed25519.PublicKey)),
+			"signature": relay.Encode(ed25519.Sign(priv, relay.SignInText(baseURL, id, ch["nonce"]))),
+			"token":     key,
+		})
+		if err := c.Write(ctx, websocket.MessageText, signIn); err != nil {
+			t.Fatalf("write sign-in: %v", err)
+		}
+		_, raw, err = c.Read(ctx)
+		if err != nil {
+			t.Fatalf("read ready: %v", err)
+		}
+		var ready map[string]string
+		_ = json.Unmarshal(raw, &ready)
+		if ready["type"] != "ready" {
+			t.Fatalf("expected ready, got %v", ready)
+		}
+		return c
+	}
+
+	t.Run("in-flight webhook ack and HTTP request survive full relay drain", func(t *testing.T) {
+		rt, srv, baseURL, key := startLoopbackRuntime(t)
+
+		// Wrap handler so we can also hold a non-webhook HTTP request (like sync PUT) across shutdown.
+		slowStarted := make(chan struct{})
+		slowRelease := make(chan struct{})
+		var releaseSlowOnce sync.Once
+		releaseSlow := func() { releaseSlowOnce.Do(func() { close(slowRelease) }) }
+		defer releaseSlow()
+		baseHandler := srv.Handler
+		srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/slow-inflight" {
+				close(slowStarted)
+				<-slowRelease
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "completed")
+				return
+			}
+			baseHandler.ServeHTTP(w, r)
+		})
+
+		// Hold a relay host socket open, reading frames so close handshakes finish immediately,
+		// but ignoring "drain" so r.Shutdown consumes its full relay deadline.
+		stubbornHost := dialSignedInHost(t, baseURL, key)
+		relayDrainSeen := make(chan struct{}, 1)
+		relayClosed := make(chan int, 1)
+		go func() {
+			for {
+				_, raw, err := stubbornHost.Read(context.Background())
+				if err != nil {
+					relayClosed <- int(websocket.CloseStatus(err))
+					return
+				}
+				if strings.Contains(string(raw), `"drain"`) {
+					select {
+					case relayDrainSeen <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+
+		// Connect a webhook host and register an entry.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/v1/host?hostId=wh-shutdown-1"
+		whConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + key}},
+		})
+		if err != nil {
+			t.Fatalf("dial webhook host: %v", err)
+		}
+		t.Cleanup(func() { whConn.CloseNow() })
+		if _, _, err := whConn.Read(ctx); err != nil {
+			t.Fatalf("read welcome: %v", err)
+		}
+		entryID := "entry_shutdown_ack_1234"
+		reg, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		if err := whConn.Write(ctx, websocket.MessageText, reg); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := whConn.Read(ctx); err != nil {
+			t.Fatalf("read webhooks_result: %v", err)
+		}
+
+		// Start an in-flight POST /hooks/<entry> and wait until the host receives the forwarded frame.
+		hookReceived := make(chan string, 1)
+		go func() {
+			_, raw, err := whConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			_ = json.Unmarshal(raw, &msg)
+			if id, ok := msg["deliveryId"].(string); ok {
+				hookReceived <- id
+			}
+		}()
+
+		type hookOutcome struct {
+			status int
+			err    error
+		}
+		hookDone := make(chan hookOutcome, 1)
+		go func() {
+			resp, err := http.Post(baseURL+"/hooks/"+entryID, "application/json", strings.NewReader(`{"ok":true}`))
+			if err != nil {
+				hookDone <- hookOutcome{err: err}
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			hookDone <- hookOutcome{status: resp.StatusCode}
+		}()
+		deliveryID := <-hookReceived
+
+		// Also start an in-flight plain HTTP request.
+		slowDone := make(chan hookOutcome, 1)
+		go func() {
+			resp, err := http.Get(baseURL + "/slow-inflight")
+			if err != nil {
+				slowDone <- hookOutcome{err: err}
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			slowDone <- hookOutcome{status: resp.StatusCode}
+		}()
+		<-slowStarted
+
+		// Trigger shutdown while the relay host is open, the webhook ack is pending, and /slow-inflight is active.
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			shutdownServers(rt.core, rt.webhooks, srv, nil, shutdownTimeouts{
+				relay: 150 * time.Millisecond,
+				http:  1500 * time.Millisecond,
+			}, nil)
+		}()
+
+		// Wait until after the relay drain deadline has elapsed and stubbornHost was force-closed with 1001.
+		<-relayDrainSeen
+		if code := <-relayClosed; code != relay.CloseGoingAway {
+			t.Fatalf("relay host close status = %d, want %d", code, relay.CloseGoingAway)
+		}
+
+		// shutdownServers must STILL be waiting for the in-flight HTTP requests.
+		time.Sleep(80 * time.Millisecond)
+		select {
+		case <-shutdownDone:
+			t.Fatal("shutdownServers returned before in-flight HTTP requests completed")
+		default:
+		}
+
+		// Now let the webhook ack and plain HTTP request finish.
+		ack, _ := json.Marshal(map[string]any{
+			"type":       "webhook_ack",
+			"deliveryId": deliveryID,
+			"status":     "accepted",
+		})
+		if err := whConn.Write(ctx, websocket.MessageText, ack); err != nil {
+			t.Fatalf("write webhook_ack during shutdown: %v", err)
+		}
+		releaseSlow()
+
+		res := <-hookDone
+		if res.err != nil || res.status != http.StatusAccepted {
+			t.Fatalf("in-flight webhook during shutdown: status=%d err=%v, want 202", res.status, res.err)
+		}
+		slowRes := <-slowDone
+		if slowRes.err != nil || slowRes.status != http.StatusOK {
+			t.Fatalf("in-flight HTTP request during shutdown: status=%d err=%v, want 200", slowRes.status, slowRes.err)
+		}
+
+		<-shutdownDone
+		// After shutdownServers returns, the webhook host WebSocket should be closed too.
+		readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+		defer readCancel()
+		if _, _, err := whConn.Read(readCtx); err == nil {
+			t.Fatal("expected webhook host WebSocket to close after shutdown")
+		}
+	})
+
+	t.Run("in-flight webhook waiting for offline host returns 503 promptly", func(t *testing.T) {
+		rt, srv, baseURL, key := startLoopbackRuntime(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/v1/host?hostId=wh-shutdown-2"
+		whConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + key}},
+		})
+		if err != nil {
+			t.Fatalf("dial webhook host: %v", err)
+		}
+		_, _, _ = whConn.Read(ctx)
+		entryID := "entry_shutdown_wait_123"
+		reg, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		_ = whConn.Write(ctx, websocket.MessageText, reg)
+		_, _, _ = whConn.Read(ctx)
+		// Disconnect host so it enters the 30s reconnect grace window.
+		_ = whConn.Close(websocket.StatusNormalClosure, "bye")
+		time.Sleep(50 * time.Millisecond)
+
+		type hookOutcome struct {
+			status int
+			err    error
+		}
+		hookDone := make(chan hookOutcome, 1)
+		go func() {
+			resp, err := http.Post(baseURL+"/hooks/"+entryID, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				hookDone <- hookOutcome{err: err}
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			hookDone <- hookOutcome{status: resp.StatusCode}
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		start := time.Now()
+		shutdownServers(rt.core, rt.webhooks, srv, nil, shutdownTimeouts{
+			relay: 100 * time.Millisecond,
+			http:  2 * time.Second,
+		}, nil)
+		elapsed := time.Since(start)
+
+		res := <-hookDone
+		if res.err != nil || res.status != http.StatusServiceUnavailable {
+			t.Fatalf("waiting webhook on shutdown: status=%d err=%v, want 503", res.status, res.err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("shutdown waited too long (%v) for offline webhook reconnect waiter", elapsed)
+		}
+	})
+
+	t.Run("logs HTTP server shutdown errors", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(started)
+				<-release
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		defer srv.Close()
+
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			resp, err := http.Get("http://" + ln.Addr().String() + "/slow")
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+		<-started
+
+		var mu sync.Mutex
+		var logs []string
+		logf := func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}
+
+		shutdownServers(nil, nil, srv, nil, shutdownTimeouts{
+			relay: 50 * time.Millisecond,
+			http:  60 * time.Millisecond,
+		}, logf)
+
+		mu.Lock()
+		joined := strings.Join(logs, "\n")
+		mu.Unlock()
+		if !strings.Contains(joined, "context deadline exceeded") {
+			t.Fatalf("expected shutdown deadline error to be logged, got %q", joined)
+		}
+	})
 }

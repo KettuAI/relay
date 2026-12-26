@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,7 +27,9 @@ import (
 	"github.com/KettuAI/relay/internal/config"
 	"github.com/KettuAI/relay/internal/private"
 	"github.com/KettuAI/relay/internal/web"
+	"github.com/KettuAI/relay/internal/webhooks"
 	"github.com/KettuAI/relay/link"
+	"github.com/KettuAI/relay/relay"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -355,15 +358,83 @@ func run() error {
 	case <-ctx.Done():
 	}
 	logf("stopping: telling computers and devices to move")
-	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	r.Shutdown(drain)
-	if rt.webhooks != nil {
-		rt.webhooks.Close()
-	}
-	server.Shutdown(drain)
-	if challenges != nil {
-		challenges.Shutdown(drain)
-	}
+	shutdownServers(r, rt.webhooks, server, challenges, shutdownTimeouts{
+		relay: relayDrainTimeout,
+		http:  httpShutdownTimeout,
+	}, logf)
 	return nil
+}
+
+const (
+	// relayDrainTimeout plus Relay.closeAll's 5s bound stays within Docker's default 10s stop timeout.
+	relayDrainTimeout   = 4 * time.Second
+	httpShutdownTimeout = 5 * time.Second
+)
+
+type shutdownTimeouts struct {
+	relay time.Duration
+	http  time.Duration
+}
+
+// shutdownServers drains relay sockets and shuts down the HTTP servers concurrently, each with its
+// own deadline, so a full relay drain cannot exhaust the HTTP server shutdown budget and total
+// shutdown time stays bounded.
+func shutdownServers(
+	r *relay.Relay,
+	wh *webhooks.Gateway,
+	server *http.Server,
+	challenges *http.Server,
+	timeouts shutdownTimeouts,
+	logf func(string, ...any),
+) {
+	if timeouts.relay <= 0 {
+		timeouts.relay = relayDrainTimeout
+	}
+	if timeouts.http <= 0 {
+		timeouts.http = httpShutdownTimeout
+	}
+	if wh != nil {
+		// Release callers waiting for offline hosts to reconnect while keeping connected
+		// webhook hosts open so in-flight webhook_ack responses can complete.
+		wh.Drain()
+	}
+
+	var wg sync.WaitGroup
+	if r != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			relayCtx, cancel := context.WithTimeout(context.Background(), timeouts.relay)
+			defer cancel()
+			r.Shutdown(relayCtx)
+		}()
+	}
+	if server != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			httpCtx, cancel := context.WithTimeout(context.Background(), timeouts.http)
+			defer cancel()
+			if err := server.Shutdown(httpCtx); err != nil && logf != nil {
+				logf("http server shutdown: %v", err)
+			}
+			if wh != nil {
+				wh.Close()
+			}
+		}()
+	} else if wh != nil {
+		wh.Close()
+	}
+	if challenges != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			challengeCtx, cancel := context.WithTimeout(context.Background(), timeouts.http)
+			defer cancel()
+			if err := challenges.Shutdown(challengeCtx); err != nil && logf != nil {
+				logf("http challenge server shutdown: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

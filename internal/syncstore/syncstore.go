@@ -831,14 +831,14 @@ const (
 	maxItemIDBytes = 240
 )
 
-// isValidItemID accepts any non-empty Unicode id that is safe as a single path
-// segment: no separators, no "." or ".." (or any ".." run), no control
+// isValidItemID accepts any non-empty valid UTF-8 id that is safe as a single
+// path segment: no separators, no "." or ".." (or any ".." run), no control
 // characters, within the rune and byte bounds above.
 func isValidItemID(id string) bool {
 	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") {
 		return false
 	}
-	if strings.ContainsAny(id, `/\`) {
+	if strings.ContainsAny(id, `/\`) || !utf8.ValidString(id) {
 		return false
 	}
 	if len(id) > maxItemIDBytes || utf8.RuneCountInString(id) > maxItemIDRunes {

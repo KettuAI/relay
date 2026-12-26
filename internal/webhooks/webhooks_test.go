@@ -383,3 +383,470 @@ func TestWebhookPersistenceAndRevokeStale(t *testing.T) {
 		t.Fatalf("persisted binding missing after reload: ok=%v binding=%+v", ok, binding)
 	}
 }
+
+func TestWebhookGracePeriodSeparateFromAckTimeout(t *testing.T) {
+	t.Run("reconnect past AckTimeout inside GracePeriod gets fresh ack window", func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{
+			Auth:        auth,
+			AckTimeout:  150 * time.Millisecond,
+			GracePeriod: 1500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		entryID := "entry_grace_window_1234"
+		hostID := "wh-grace-cap-host"
+		c1 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c1)
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		_ = readJSON(t, ctx, c1)
+		_ = c1.Close(websocket.StatusNormalClosure, "restart")
+		time.Sleep(50 * time.Millisecond)
+
+		results := make(chan int, 1)
+		go func() {
+			r, postErr := http.Post(srv.URL+"/hooks/"+entryID, "application/json", strings.NewReader(`{"x":1}`))
+			if postErr != nil {
+				results <- 0
+				return
+			}
+			defer r.Body.Close()
+			_, _ = io.ReadAll(r.Body)
+			results <- r.StatusCode
+		}()
+
+		// Reconnect well after AckTimeout (150ms) but inside GracePeriod (1500ms).
+		time.Sleep(350 * time.Millisecond)
+		c2 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c2)
+		msg := readJSON(t, ctx, c2)
+		// Spend part of the fresh ack window before replying.
+		time.Sleep(70 * time.Millisecond)
+		writeJSONFrame(t, ctx, c2, map[string]any{
+			"type":       "webhook_ack",
+			"deliveryId": msg["deliveryId"],
+			"status":     "accepted",
+		})
+
+		if code := <-results; code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202", code)
+		}
+	})
+
+	t.Run("reconnect near end of grace window still gets full ack timeout", func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{
+			Auth:        auth,
+			AckTimeout:  300 * time.Millisecond,
+			GracePeriod: 350 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		entryID := "entry_grace_edge_123456"
+		hostID := "wh-grace-edge-host"
+		c1 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c1)
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		_ = readJSON(t, ctx, c1)
+		_ = c1.Close(websocket.StatusNormalClosure, "restart")
+		time.Sleep(50 * time.Millisecond)
+
+		results := make(chan int, 1)
+		go func() {
+			r, postErr := http.Post(srv.URL+"/hooks/"+entryID, "application/json", strings.NewReader(`{"x":2}`))
+			if postErr != nil {
+				results <- 0
+				return
+			}
+			defer r.Body.Close()
+			_, _ = io.ReadAll(r.Body)
+			results <- r.StatusCode
+		}()
+
+		// Reconnect with ~120ms of grace left, then ack after 180ms (past grace end, inside AckTimeout).
+		time.Sleep(180 * time.Millisecond)
+		c2 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c2)
+		msg := readJSON(t, ctx, c2)
+		time.Sleep(160 * time.Millisecond)
+		writeJSONFrame(t, ctx, c2, map[string]any{
+			"type":       "webhook_ack",
+			"deliveryId": msg["deliveryId"],
+			"status":     "accepted",
+		})
+
+		if code := <-results; code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202", code)
+		}
+	})
+
+	t.Run("grace expiry returns 503 offline without leaking waiters", func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{
+			Auth:        auth,
+			AckTimeout:  50 * time.Millisecond,
+			GracePeriod: 150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		entryID := "entry_grace_expire_1234"
+		hostID := "wh-grace-expire-host"
+		c1 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c1)
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		_ = readJSON(t, ctx, c1)
+		_ = c1.Close(websocket.StatusNormalClosure, "restart")
+		time.Sleep(30 * time.Millisecond)
+
+		start := time.Now()
+		resp, err := http.Post(srv.URL+"/hooks/"+entryID, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusServiceUnavailable || body["error"] != "offline" {
+			t.Fatalf("got %d %v, want 503 offline", resp.StatusCode, body)
+		}
+		// Should have waited roughly the remaining grace window (> AckTimeout of 50ms).
+		if elapsed < 80*time.Millisecond {
+			t.Fatalf("returned too early (%v), expected grace wait", elapsed)
+		}
+		gw.mu.Lock()
+		waitersLen := len(gw.waiters)
+		waiterCount := gw.waiterCount
+		gw.mu.Unlock()
+		if waitersLen != 0 || waiterCount != 0 {
+			t.Fatalf("leaked waiters: map=%d count=%d", waitersLen, waiterCount)
+		}
+	})
+
+	t.Run("caller disconnect stops wait in both reconnect and ack phases", func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{
+			Auth:        auth,
+			AckTimeout:  5 * time.Second,
+			GracePeriod: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		entryID := "entry_cancel_phases_123"
+		hostID := "wh-cancel-host"
+		c1 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c1)
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+		_ = readJSON(t, ctx, c1)
+		_ = c1.Close(websocket.StatusNormalClosure, "restart")
+		time.Sleep(40 * time.Millisecond)
+
+		// Phase 1: cancel while waiting for host reconnect.
+		p1Ctx, p1Cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer p1Cancel()
+		req1, _ := http.NewRequestWithContext(p1Ctx, http.MethodPost, srv.URL+"/hooks/"+entryID, strings.NewReader(`{}`))
+		start := time.Now()
+		resp1, err1 := http.DefaultClient.Do(req1)
+		if err1 == nil {
+			resp1.Body.Close()
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("phase 1 did not abort promptly on caller cancel: %v", time.Since(start))
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			gw.mu.Lock()
+			wc := gw.waiterCount
+			gw.mu.Unlock()
+			if wc == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		gw.mu.Lock()
+		if len(gw.waiters) != 0 || gw.waiterCount != 0 {
+			gw.mu.Unlock()
+			t.Fatalf("phase 1 leaked waiter after cancel")
+		}
+		gw.mu.Unlock()
+
+		// Phase 2: host is online, receives webhook, never acks; caller cancels.
+		c2 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+		_ = readJSON(t, ctx, c2)
+
+		p2Ctx, p2Cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer p2Cancel()
+		req2, _ := http.NewRequestWithContext(p2Ctx, http.MethodPost, srv.URL+"/hooks/"+entryID, strings.NewReader(`{"p":2}`))
+		start = time.Now()
+		resp2, err2 := http.DefaultClient.Do(req2)
+		if err2 == nil {
+			resp2.Body.Close()
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("phase 2 did not abort promptly on caller cancel: %v", time.Since(start))
+		}
+		// Ensure host received the webhook (meaning we were in phase 2) and pending map clears.
+		_ = readJSON(t, ctx, c2)
+		key := hostKey{owner: "default", hostID: hostID}
+		deadline = time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			gw.mu.Lock()
+			sess := gw.hosts[key]
+			gw.mu.Unlock()
+			if sess != nil {
+				sess.pendingMu.Lock()
+				n := len(sess.pending)
+				sess.pendingMu.Unlock()
+				if n == 0 {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("phase 2 pending delivery was not cleared after caller cancel")
+	})
+
+	t.Run("caps concurrent waiters per host and across gateway", func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{
+			Auth:              auth,
+			AckTimeout:        2 * time.Second,
+			GracePeriod:       3 * time.Second,
+			MaxWaitingPerHost: 2,
+			MaxWaiting:        3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		entryA := "entry_cap_host_a_123456"
+		entryB := "entry_cap_host_b_123456"
+		hostA := "wh-cap-host-a"
+		hostB := "wh-cap-host-b"
+
+		for _, pair := range [][2]string{{hostA, entryA}, {hostB, entryB}} {
+			c := dialWebhookHost(t, srv, "/v1/host", pair[0], "krk_1")
+			_ = readJSON(t, ctx, c)
+			writeJSONFrame(t, ctx, c, map[string]any{"type": "webhooks", "entryIds": []string{pair[1]}})
+			_ = readJSON(t, ctx, c)
+			_ = c.Close(websocket.StatusNormalClosure, "restart")
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		waitForCount := func(want int) {
+			t.Helper()
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				gw.mu.Lock()
+				got := gw.waiterCount
+				gw.mu.Unlock()
+				if got == want {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			gw.mu.Lock()
+			got := gw.waiterCount
+			gw.mu.Unlock()
+			t.Fatalf("waiterCount = %d, want %d", got, want)
+		}
+
+		// Queue 2 calls for hostA (hits per-host cap of 2).
+		resA := make(chan int, 2)
+		for range 2 {
+			go func() {
+				r, err := http.Post(srv.URL+"/hooks/"+entryA, "application/json", strings.NewReader(`{}`))
+				if err != nil {
+					resA <- 0
+					return
+				}
+				defer r.Body.Close()
+				resA <- r.StatusCode
+			}()
+		}
+		waitForCount(2)
+
+		// 3rd call for hostA is rejected immediately without waiting.
+		start := time.Now()
+		rOverHost, err := http.Post(srv.URL+"/hooks/"+entryA, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rOverHost.Body.Close()
+		if rOverHost.StatusCode != http.StatusServiceUnavailable || time.Since(start) > time.Second {
+			t.Fatalf("over per-host cap: status=%d elapsed=%v", rOverHost.StatusCode, time.Since(start))
+		}
+
+		// Queue 1 call for hostB (hits global cap of 3).
+		resB := make(chan int, 1)
+		go func() {
+			r, err := http.Post(srv.URL+"/hooks/"+entryB, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				resB <- 0
+				return
+			}
+			defer r.Body.Close()
+			resB <- r.StatusCode
+		}()
+		waitForCount(3)
+
+		// 2nd call for hostB is rejected immediately by the global cap.
+		start = time.Now()
+		rOverGlobal, err := http.Post(srv.URL+"/hooks/"+entryB, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rOverGlobal.Body.Close()
+		if rOverGlobal.StatusCode != http.StatusServiceUnavailable || time.Since(start) > time.Second {
+			t.Fatalf("over global cap: status=%d elapsed=%v", rOverGlobal.StatusCode, time.Since(start))
+		}
+
+		// Reconnect both hosts and ack all 3 queued calls.
+		cA := dialWebhookHost(t, srv, "/v1/host", hostA, "krk_1")
+		_ = readJSON(t, ctx, cA)
+		for range 2 {
+			msg := readJSON(t, ctx, cA)
+			writeJSONFrame(t, ctx, cA, map[string]any{"type": "webhook_ack", "deliveryId": msg["deliveryId"], "status": "accepted"})
+		}
+		cB := dialWebhookHost(t, srv, "/v1/host", hostB, "krk_1")
+		_ = readJSON(t, ctx, cB)
+		msgB := readJSON(t, ctx, cB)
+		writeJSONFrame(t, ctx, cB, map[string]any{"type": "webhook_ack", "deliveryId": msgB["deliveryId"], "status": "accepted"})
+
+		for range 2 {
+			if code := <-resA; code != http.StatusAccepted {
+				t.Fatalf("hostA queued call status = %d, want 202", code)
+			}
+		}
+		if code := <-resB; code != http.StatusAccepted {
+			t.Fatalf("hostB queued call status = %d, want 202", code)
+		}
+		waitForCount(0)
+	})
+}
+
+func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{
+		Auth:        auth,
+		AckTimeout:  2 * time.Second,
+		GracePeriod: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	onlineEntry := "entry_drain_online_1234"
+	offlineEntry := "entry_drain_offline_123"
+	onlineConn := dialWebhookHost(t, srv, "/v1/host", "wh-drain-online", "krk_1")
+	_ = readJSON(t, ctx, onlineConn)
+	writeJSONFrame(t, ctx, onlineConn, map[string]any{"type": "webhooks", "entryIds": []string{onlineEntry}})
+	_ = readJSON(t, ctx, onlineConn)
+
+	offlineConn := dialWebhookHost(t, srv, "/v1/host", "wh-drain-offline", "krk_1")
+	_ = readJSON(t, ctx, offlineConn)
+	writeJSONFrame(t, ctx, offlineConn, map[string]any{"type": "webhooks", "entryIds": []string{offlineEntry}})
+	_ = readJSON(t, ctx, offlineConn)
+	_ = offlineConn.Close(websocket.StatusNormalClosure, "bye")
+	time.Sleep(40 * time.Millisecond)
+
+	offlineDone := make(chan int, 1)
+	go func() {
+		r, err := http.Post(srv.URL+"/hooks/"+offlineEntry, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			offlineDone <- 0
+			return
+		}
+		defer r.Body.Close()
+		offlineDone <- r.StatusCode
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	gw.Drain()
+
+	// Offline waiter wakes up immediately with 503.
+	select {
+	case code := <-offlineDone:
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("offline waiter status = %d, want 503", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("offline waiter did not wake up on Drain")
+	}
+
+	// New host upgrades are rejected with 503 shutting_down.
+	resp, err := http.Get(srv.URL + "/v1/host?hostId=wh-drain-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("new host during Drain: status = %d, want 503", resp.StatusCode)
+	}
+
+	// Already-connected host still completes webhook forwarding until Close is called.
+	onlineDone := make(chan int, 1)
+	go func() {
+		r, err := http.Post(srv.URL+"/hooks/"+onlineEntry, "application/json", strings.NewReader(`{"ok":1}`))
+		if err != nil {
+			onlineDone <- 0
+			return
+		}
+		defer r.Body.Close()
+		onlineDone <- r.StatusCode
+	}()
+	msg := readJSON(t, ctx, onlineConn)
+	writeJSONFrame(t, ctx, onlineConn, map[string]any{
+		"type":       "webhook_ack",
+		"deliveryId": msg["deliveryId"],
+		"status":     "accepted",
+	})
+	if code := <-onlineDone; code != http.StatusAccepted {
+		t.Fatalf("online host during Drain: status = %d, want 202", code)
+	}
+}

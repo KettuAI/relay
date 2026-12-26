@@ -56,6 +56,10 @@ const (
 	DefaultAckTimeout = 10 * time.Second
 	// DefaultAuthTimeout is how long an unauthenticated host socket has to send its auth frame.
 	DefaultAuthTimeout = 10 * time.Second
+	// DefaultMaxWaitingPerHost caps concurrent webhook calls waiting for one disconnected host to reconnect.
+	DefaultMaxWaitingPerHost = 64
+	// DefaultMaxWaiting caps total concurrent webhook calls waiting for disconnected hosts across the gateway.
+	DefaultMaxWaiting = 512
 
 	writeTimeout      = 10 * time.Second
 	keepaliveInterval = 30 * time.Second
@@ -153,15 +157,17 @@ type Authenticator interface {
 
 // Options configures a Gateway. Zero values fall back to safe defaults.
 type Options struct {
-	Auth           Authenticator
-	Address        func(*http.Request) string
-	StorePath      string
-	IPPerMinute    int
-	EntryPerMinute int
-	GracePeriod    time.Duration
-	AckTimeout     time.Duration
-	AuthTimeout    time.Duration
-	Now            func() time.Time
+	Auth              Authenticator
+	Address           func(*http.Request) string
+	StorePath         string
+	IPPerMinute       int
+	EntryPerMinute    int
+	GracePeriod       time.Duration
+	AckTimeout        time.Duration
+	AuthTimeout       time.Duration
+	MaxWaitingPerHost int
+	MaxWaiting        int
+	Now               func() time.Time
 }
 
 type hostKey struct {
@@ -275,23 +281,27 @@ func (l *minuteLimiter) take(key string, limit int, now time.Time) bool {
 
 // Gateway routes inbound /hooks/<entryId> requests to connected Kettu hosts over WebSockets.
 type Gateway struct {
-	auth           Authenticator
-	address        func(*http.Request) string
-	storePath      string
-	ipPerMinute    int
-	entryPerMinute int
-	gracePeriod    time.Duration
-	ackTimeout     time.Duration
-	authTimeout    time.Duration
-	now            func() time.Time
+	auth              Authenticator
+	address           func(*http.Request) string
+	storePath         string
+	ipPerMinute       int
+	entryPerMinute    int
+	gracePeriod       time.Duration
+	ackTimeout        time.Duration
+	authTimeout       time.Duration
+	maxWaitingPerHost int
+	maxWaiting        int
+	now               func() time.Time
 
 	limiter *minuteLimiter
 
 	mu           sync.Mutex
+	draining     bool
 	closed       bool
 	hosts        map[hostKey]*hostSession
 	disconnected map[hostKey]time.Time
 	waiters      map[hostKey]map[chan struct{}]struct{}
+	waiterCount  int
 	entries      map[string]entryBinding
 }
 
@@ -315,6 +325,12 @@ func New(opts Options) (*Gateway, error) {
 	if opts.AuthTimeout <= 0 {
 		opts.AuthTimeout = DefaultAuthTimeout
 	}
+	if opts.MaxWaitingPerHost <= 0 {
+		opts.MaxWaitingPerHost = DefaultMaxWaitingPerHost
+	}
+	if opts.MaxWaiting <= 0 {
+		opts.MaxWaiting = DefaultMaxWaiting
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -322,20 +338,22 @@ func New(opts Options) (*Gateway, error) {
 		opts.Address = func(r *http.Request) string { return r.RemoteAddr }
 	}
 	g := &Gateway{
-		auth:           opts.Auth,
-		address:        opts.Address,
-		storePath:      opts.StorePath,
-		ipPerMinute:    opts.IPPerMinute,
-		entryPerMinute: opts.EntryPerMinute,
-		gracePeriod:    opts.GracePeriod,
-		ackTimeout:     opts.AckTimeout,
-		authTimeout:    opts.AuthTimeout,
-		now:            opts.Now,
-		limiter:        newMinuteLimiter(),
-		hosts:          map[hostKey]*hostSession{},
-		disconnected:   map[hostKey]time.Time{},
-		waiters:        map[hostKey]map[chan struct{}]struct{}{},
-		entries:        map[string]entryBinding{},
+		auth:              opts.Auth,
+		address:           opts.Address,
+		storePath:         opts.StorePath,
+		ipPerMinute:       opts.IPPerMinute,
+		entryPerMinute:    opts.EntryPerMinute,
+		gracePeriod:       opts.GracePeriod,
+		ackTimeout:        opts.AckTimeout,
+		authTimeout:       opts.AuthTimeout,
+		maxWaitingPerHost: opts.MaxWaitingPerHost,
+		maxWaiting:        opts.MaxWaiting,
+		now:               opts.Now,
+		limiter:           newMinuteLimiter(),
+		hosts:             map[hostKey]*hostSession{},
+		disconnected:      map[hostKey]time.Time{},
+		waiters:           map[hostKey]map[chan struct{}]struct{}{},
+		entries:           map[string]entryBinding{},
 	}
 	if g.storePath != "" {
 		if err := g.loadEntries(); err != nil {
@@ -444,9 +462,9 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	g.mu.Lock()
-	closed := g.closed
+	stopping := g.closed || g.draining
 	g.mu.Unlock()
-	if closed {
+	if stopping {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "shutting_down"}, nil)
 		return
 	}
@@ -585,7 +603,7 @@ func (g *Gateway) keepaliveLoop(ctx context.Context, session *hostSession) {
 
 func (g *Gateway) attachSession(session *hostSession) bool {
 	g.mu.Lock()
-	if g.closed {
+	if g.closed || g.draining {
 		g.mu.Unlock()
 		return false
 	}
@@ -795,10 +813,9 @@ func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID stri
 	}
 
 	deliveryID := newDeliveryID()
-	deadline := now.Add(g.ackTimeout)
 	target := hostKey{owner: binding.Owner, hostID: binding.HostID}
 
-	session := g.waitForHost(r.Context(), target, deadline)
+	session := g.waitForHost(r.Context(), target)
 	if session == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error":      "offline",
@@ -823,7 +840,8 @@ func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID stri
 		payload["query"] = query
 	}
 
-	sendCtx, sendCancel := context.WithDeadline(r.Context(), deadline)
+	ackDeadline := time.Now().Add(g.ackTimeout)
+	sendCtx, sendCancel := context.WithDeadline(r.Context(), ackDeadline)
 	sendErr := session.writeJSON(sendCtx, payload)
 	sendCancel()
 	if sendErr != nil {
@@ -834,7 +852,7 @@ func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID stri
 		return
 	}
 
-	remaining := time.Until(deadline)
+	remaining := time.Until(ackDeadline)
 	if remaining < 0 {
 		remaining = 0
 	}
@@ -888,11 +906,22 @@ func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID stri
 	}
 }
 
-func (g *Gateway) waitForHost(ctx context.Context, key hostKey, deadline time.Time) *hostSession {
+func (g *Gateway) waitForHost(ctx context.Context, key hostKey) *hostSession {
+	if ctx.Err() != nil {
+		return nil
+	}
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil
+	}
 	if s := g.hosts[key]; s != nil {
 		g.mu.Unlock()
 		return s
+	}
+	if g.draining {
+		g.mu.Unlock()
+		return nil
 	}
 	discAt, recentlyDisc := g.disconnected[key]
 	if !recentlyDisc {
@@ -906,18 +935,19 @@ func (g *Gateway) waitForHost(ctx context.Context, key hostKey, deadline time.Ti
 		g.mu.Unlock()
 		return nil
 	}
-	waitUntil := graceEnds
-	if deadline.Before(waitUntil) {
-		waitUntil = deadline
+	if len(g.waiters[key]) >= g.maxWaitingPerHost || g.waiterCount >= g.maxWaiting {
+		g.mu.Unlock()
+		return nil
 	}
 	ch := make(chan struct{})
 	if g.waiters[key] == nil {
 		g.waiters[key] = map[chan struct{}]struct{}{}
 	}
 	g.waiters[key][ch] = struct{}{}
+	g.waiterCount++
 	g.mu.Unlock()
 
-	waitDur := waitUntil.Sub(now)
+	waitDur := graceEnds.Sub(now)
 	if waitDur <= 0 {
 		waitDur = time.Millisecond
 	}
@@ -937,7 +967,17 @@ func (g *Gateway) waitForHost(ctx context.Context, key hostKey, deadline time.Ti
 			delete(g.waiters, key)
 		}
 	}
+	g.waiterCount--
+	if g.closed || ctx.Err() != nil {
+		g.mu.Unlock()
+		return nil
+	}
 	s := g.hosts[key]
+	if s == nil {
+		if discAt2, ok := g.disconnected[key]; ok && !discAt2.Add(g.gracePeriod).After(g.now()) {
+			delete(g.disconnected, key)
+		}
+	}
 	g.mu.Unlock()
 	return s
 }
@@ -961,9 +1001,27 @@ func (g *Gateway) RevokeStale() {
 	}
 }
 
+// Drain stops accepting new host connections and wakes any webhook callers waiting for a
+// disconnected host to reconnect, while keeping already-connected host sessions open so
+// in-flight acknowledgments can finish during HTTP shutdown.
+func (g *Gateway) Drain() {
+	g.mu.Lock()
+	g.draining = true
+	waiters := g.waiters
+	g.waiters = map[hostKey]map[chan struct{}]struct{}{}
+	g.mu.Unlock()
+
+	for _, set := range waiters {
+		for ch := range set {
+			close(ch)
+		}
+	}
+}
+
 // Close shuts down the gateway, disconnecting all hosts and waking any pending waiters.
 func (g *Gateway) Close() {
 	g.mu.Lock()
+	g.draining = true
 	g.closed = true
 	sessions := make([]*hostSession, 0, len(g.hosts))
 	for _, s := range g.hosts {
