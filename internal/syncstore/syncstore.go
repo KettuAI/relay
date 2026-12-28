@@ -12,6 +12,7 @@
 package syncstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -50,6 +51,9 @@ const (
 // ErrUnauthorized indicates invalid or missing credentials.
 var ErrUnauthorized = errors.New("syncstore: unauthorized")
 
+// ErrCorruptIndex indicates a namespace's index.json could not be parsed.
+var ErrCorruptIndex = errors.New("syncstore: corrupt index")
+
 // AllowedDomains matches Kettu's official sync domain whitelist 1:1.
 var AllowedDomains = map[string]struct{}{
 	"settings":       {},
@@ -87,6 +91,7 @@ type Options struct {
 	MaxItems          int   // <=0 -> DefaultMaxItems
 	RequestsPerMinute int   // <=0 -> defaultRequestsPerMinute
 	Now               func() time.Time
+	Logf              func(string, ...any)
 }
 
 type vaultIndex struct {
@@ -149,6 +154,7 @@ type Store struct {
 	maxItems   int
 	rpm        int
 	now        func() time.Time
+	logf       func(string, ...any)
 	limiter    *minuteLimiter
 
 	mu         sync.Mutex
@@ -195,6 +201,7 @@ func New(opts Options) (*Store, error) {
 		maxItems:   maxItems,
 		rpm:        rpm,
 		now:        nowFn,
+		logf:       opts.Logf,
 		limiter:    newMinuteLimiter(),
 		namespaces: map[string]*namespaceState{},
 	}, nil
@@ -213,7 +220,7 @@ func namespaceDirName(ns string) string {
 	return "acc-" + hex.EncodeToString(sum[:16])
 }
 
-func (s *Store) getNamespace(ns string) (*namespaceState, error) {
+func (s *Store) namespaceState(ns string) *namespaceState {
 	s.mu.Lock()
 	st, ok := s.namespaces[ns]
 	if !ok {
@@ -223,14 +230,15 @@ func (s *Store) getNamespace(ns string) (*namespaceState, error) {
 		s.namespaces[ns] = st
 	}
 	s.mu.Unlock()
+	return st
+}
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
+func loadIndexLocked(st *namespaceState) error {
 	if st.index != nil {
-		return st, nil
+		return nil
 	}
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
-		return nil, err
+		return err
 	}
 	idxPath := filepath.Join(st.dir, "index.json")
 	raw, err := os.ReadFile(idxPath)
@@ -240,14 +248,17 @@ func (s *Store) getNamespace(ns string) (*namespaceState, error) {
 			Generation: 1,
 			Items:      map[string]*itemEntry{},
 		}
-		return st, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return fmt.Errorf("%w %s: unexpected null JSON value", ErrCorruptIndex, idxPath)
 	}
 	var idx vaultIndex
 	if err := json.Unmarshal(raw, &idx); err != nil {
-		return nil, fmt.Errorf("syncstore: corrupt index %s: %w", idxPath, err)
+		return fmt.Errorf("%w %s: %w", ErrCorruptIndex, idxPath, err)
 	}
 	if idx.Generation <= 0 {
 		idx.Generation = 1
@@ -256,18 +267,32 @@ func (s *Store) getNamespace(ns string) (*namespaceState, error) {
 		idx.Items = map[string]*itemEntry{}
 	}
 	st.index = &idx
+	return nil
+}
+
+func (s *Store) getNamespace(ns string) (*namespaceState, error) {
+	st := s.namespaceState(ns)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := loadIndexLocked(st); err != nil {
+		return nil, err
+	}
 	return st, nil
 }
 
-func (st *namespaceState) saveIndexLocked() error {
+func (st *namespaceState) writeIndexLocked(idx *vaultIndex) error {
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(st.index)
+	raw, err := json.Marshal(idx)
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(filepath.Join(st.dir, "index.json"), raw)
+}
+
+func (st *namespaceState) saveIndexLocked() error {
+	return st.writeIndexLocked(st.index)
 }
 
 func (st *namespaceState) pruneExpiredLocked(nowMs int64) bool {
@@ -336,13 +361,30 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.getNamespace(ns)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "Failed to load sync store.", nil)
+	sub := strings.TrimPrefix(r.URL.Path, "/v1/sync")
+	if sub == "/reset" {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST, OPTIONS")
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed.", nil)
+			return
+		}
+		s.handleReset(w, s.namespaceState(ns), now)
 		return
 	}
 
-	sub := strings.TrimPrefix(r.URL.Path, "/v1/sync")
+	st, err := s.getNamespace(ns)
+	if err != nil {
+		if s.logf != nil {
+			s.logf("syncstore: %v", err)
+		}
+		if errors.Is(err, ErrCorruptIndex) {
+			writeError(w, http.StatusInternalServerError, "internal", "Sync store index.json is corrupt. Call POST /v1/sync/reset to reinitialize or repair index.json on the server.", nil)
+		} else {
+			writeError(w, http.StatusInternalServerError, "internal", "Failed to load sync store.", nil)
+		}
+		return
+	}
+
 	switch {
 	case sub == "/status":
 		if r.Method != http.MethodGet {
@@ -358,13 +400,6 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleList(w, r, st, now)
-	case sub == "/reset":
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", "POST, OPTIONS")
-			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed.", nil)
-			return
-		}
-		s.handleReset(w, st, now)
 	case strings.HasPrefix(sub, "/items/"):
 		rest := strings.TrimPrefix(sub, "/items/")
 		parts := strings.Split(rest, "/")
@@ -801,20 +836,73 @@ func (s *Store) handleReset(w http.ResponseWriter, st *namespaceState, now time.
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	_ = os.RemoveAll(filepath.Join(st.dir, "blobs"))
-	st.index.Generation++
-	st.index.NextRevision = 0
+	idxPath := filepath.Join(st.dir, "index.json")
+	nextGen := 1
+	var corruptErr error
+	if st.index != nil {
+		nextGen = st.index.Generation + 1
+	} else if err := loadIndexLocked(st); err == nil {
+		nextGen = st.index.Generation + 1
+	} else if errors.Is(err, ErrCorruptIndex) {
+		corruptErr = err
+		nextGen = 1
+	} else {
+		if s.logf != nil {
+			s.logf("syncstore: %v", err)
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to load sync store.", nil)
+		return
+	}
+
+	aside := ""
+	if corruptErr != nil {
+		aside = corruptAsidePath(idxPath, nowMs)
+		if err := os.Rename(idxPath, aside); err != nil {
+			if s.logf != nil {
+				s.logf("syncstore: failed to move corrupt index %s aside: %v", idxPath, err)
+			}
+			writeError(w, http.StatusInternalServerError, "internal", "Failed to reset sync vault.", nil)
+			return
+		}
+		syncDir(st.dir)
+	}
+
 	updatedAt := nowMs
-	st.index.UpdatedAt = &updatedAt
-	st.index.Items = map[string]*itemEntry{}
-	if err := st.saveIndexLocked(); err != nil {
+	nextIndex := &vaultIndex{
+		Version:    1,
+		Generation: nextGen,
+		UpdatedAt:  &updatedAt,
+		Items:      map[string]*itemEntry{},
+	}
+	if err := st.writeIndexLocked(nextIndex); err != nil {
+		if aside != "" {
+			_ = os.Rename(aside, idxPath)
+			syncDir(st.dir)
+		}
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to reset sync vault.", nil)
 		return
 	}
+
+	if corruptErr != nil && s.logf != nil {
+		s.logf("syncstore: recovered corrupt index %s during reset (preserved at %s): %v", idxPath, aside, corruptErr)
+	}
+	_ = os.RemoveAll(filepath.Join(st.dir, "blobs"))
+	st.index = nextIndex
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"vaultGeneration": st.index.Generation,
 		"usedBytes":       0,
 	})
+}
+
+func corruptAsidePath(basePath string, nowMs int64) string {
+	aside := fmt.Sprintf("%s.corrupt-%d", basePath, nowMs)
+	if _, err := os.Lstat(aside); errors.Is(err, os.ErrNotExist) {
+		return aside
+	}
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s.corrupt-%d-%s", basePath, nowMs, hex.EncodeToString(b))
 }
 
 func itemKey(domain, itemID string) string { return domain + "\x00" + itemID }
@@ -1000,10 +1088,27 @@ func writeFileAtomic(path string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -98,7 +100,7 @@ func TestAccessKeyDiscoveryEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test")
+	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +223,7 @@ func TestAccountTokenModeDiscoveryIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRelayRuntime(cfg, nil, nil, "0.2.0-test")
+	rt, err := newRelayRuntime(cfg, nil, nil, "0.2.0-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +303,7 @@ func TestDiscoveryDisabledReturns404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test")
+	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +352,7 @@ func TestRelayRuntimeWebhooksEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test")
+	rt, err := newRelayRuntime(cfg, store, nil, "0.2.0-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +441,7 @@ func TestRelayRuntimeSyncStoreEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRelayRuntime(cfg, store, nil, "0.3.0-test")
+	rt, err := newRelayRuntime(cfg, store, nil, "0.3.0-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,5 +488,45 @@ func TestRelayRuntimeSyncStoreEndToEnd(t *testing.T) {
 	statusResp.Body.Close()
 	if statusResp.StatusCode != http.StatusOK || status["enabled"] != true || int(status["itemCount"].(float64)) != 1 {
 		t.Fatalf("unexpected sync status: %d %+v", statusResp.StatusCode, status)
+	}
+}
+
+func TestRelayRuntimeStartsWithCorruptWebhooksStore(t *testing.T) {
+	dataDir := t.TempDir()
+	webhooksPath := filepath.Join(dataDir, "webhooks.json")
+	if err := os.WriteFile(webhooksPath, []byte(`{"version":1,"entries":{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(func(k string) string {
+		switch k {
+		case "KETTU_RELAY_DATA":
+			return dataDir
+		case "KETTU_RELAY_WEB":
+			return "off"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := accesskey.Load(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	rt, err := newRelayRuntime(cfg, store, nil, "0.3.0-test", func(format string, args ...any) {
+		logged = append(logged, format)
+	})
+	if err != nil {
+		t.Fatalf("newRelayRuntime failed with corrupt webhooks.json: %v", err)
+	}
+	defer rt.webhooks.Close()
+	if len(logged) == 0 {
+		t.Fatal("expected warning log from corrupt webhooks.json recovery")
+	}
+	matches, err := filepath.Glob(webhooksPath + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 quarantined corrupt file, got %v (err=%v)", matches, err)
 	}
 }

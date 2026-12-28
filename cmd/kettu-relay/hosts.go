@@ -141,6 +141,7 @@ func newRelayRuntime(
 	store *accesskey.Store,
 	updater *web.Updater,
 	ver string,
+	logf func(string, ...any),
 ) (*relayRuntime, error) {
 	rt := &relayRuntime{
 		cfg:     cfg,
@@ -244,6 +245,7 @@ func newRelayRuntime(
 			IPPerMinute:    cfg.WebhooksPerMinute,
 			EntryPerMinute: cfg.WebhookEntriesPerMinute,
 			GracePeriod:    cfg.WebhookGrace,
+			Logf:           logf,
 		})
 		if gwErr != nil {
 			return nil, gwErr
@@ -260,6 +262,7 @@ func newRelayRuntime(
 			CORSOrigin: rt.corsAllowedOrigin,
 			QuotaBytes: cfg.SyncQuotaBytes,
 			MaxItems:   cfg.SyncMaxItems,
+			Logf:       logf,
 		})
 		if stErr != nil {
 			return nil, stErr
