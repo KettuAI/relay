@@ -6,7 +6,7 @@ Thanks for helping improve Kettu Relay.
 
 ## How to contribute
 
-Starting with v0.2, this repository welcomes community pull requests alongside bug reports and feature ideas. Every pull request is reviewed and approved by the maintainer (`@Amigoer`) before merge.
+Starting with v0.2, this repository welcomes community pull requests alongside bug reports and feature ideas. [How pull requests are reviewed](#how-pull-requests-are-reviewed) says what each one needs to merge.
 
 - **Bugs and ideas**: open an [issue](https://github.com/KettuAI/relay/issues) in any language.
 - **Security problems**: follow [SECURITY.md](./SECURITY.md); never post them in a public issue or pull request.
@@ -32,22 +32,24 @@ Starting with v0.2, this repository welcomes community pull requests alongside b
    If dependencies change, also refresh `THIRD_PARTY_NOTICES.txt` via `scripts/notices.sh`.
 4. Open a pull request targeting **`dev`** (never `main`; `main` only receives release promotions from `dev`). Use an English Conventional Commits 1.0.0 PR title (e.g. `fix: handle empty payload gracefully`).
 5. **Sign the CLA**: every author of the pull request must sign the [KettuAI Contributor License Agreement (CLA)](https://github.com/KettuAI/.github/blob/main/CLA.md) before it can merge. Read it, then post this exact sentence as a comment on your pull request: `I have read the CLA Document and I hereby sign the CLA`. Once per repository is enough until a new version of the CLA is published.
-6. **Maintainer review**: external fork CI runs after maintainer approval, and every pull request requires approval from `@Amigoer` plus green required checks before squash merge into `dev`. Pushing new commits after approval dismisses the previous approval for re-review.
+6. **Review and merge**: CI runs from forks start once the maintainer allows them. After the review described [below](#how-pull-requests-are-reviewed), the pull request is squash-merged into `dev`. New commits are reviewed again.
 
 ### Review requirements (mandatory for community PRs)
 
-All community and third-party pull requests must be reviewed and approved by `@Amigoer` before merging into `dev` or `main`. To make end-to-end review fast and actionable, every pull request must include:
+To make end-to-end review fast and actionable, every pull request must include:
 
 1. **UI changes — Before & After comparison required**: attach clear **Before and After screenshots** (or a short screen recording), covering both light and dark themes where applicable. Pull requests that change UI without Before/After visual comparison cannot be reviewed.
 2. **Logic or behavior changes — explain how it works**: clearly describe the root cause or goal, **how the change is implemented**, key edge cases, and **how you verified the end-to-end result**.
 
 ### How pull requests are reviewed
 
-1. **Automatic checks**: the CLA, the target branch and title, the description, the linked issue, and CI. Runs from forks start once the maintainer allows them.
-2. **First review**: an automated review comments on the change. Fix or answer each comment; it does not decide whether the pull request merges.
-3. **Approval**: one approval from the maintainer (`@Amigoer`). Reviews by other community members are welcome and help the decision, but do not count as the approval. Workflows, dependencies, signing and updates, permissions, remote access, and licenses are always approved by the maintainer.
+1. **Automatic checks**: the CLA, the target branch and title, the description, the linked issue, and CI.
+2. **First review**: an automated review reads the whole change. Fix or answer each comment.
+3. **Who decides**:
+   - **Bug fixes that change nothing users see in the interface** merge once the review finds no open problem and CI is green.
+   - **Everything else**, and always workflows, dependencies, signing and updates, permissions, remote access, and licenses, is approved by the maintainer (`@Amigoer`).
 
-A pull request merges when the CLA is signed, every check is green, every review conversation is resolved, and it is approved.
+A pull request merges only when the CLA is signed, every check is green, and every review conversation is resolved. Reviews by other community members are welcome and help the decision, but do not count as the approval.
 
 - **At most 5 open pull requests per person** in this repository. Finish or close one before opening the next.
 - **14 days without an answer** to a review closes the pull request. You can reopen it when you are ready to go on.
