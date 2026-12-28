@@ -204,6 +204,9 @@ type hostSession struct {
 
 	pendingMu sync.Mutex
 	pending   map[string]chan webhookAckResult
+	// Closed once the welcome frame has been written. The session is found by deliveries before that,
+	// and a host takes the first frame it reads for the welcome.
+	welcomed chan struct{}
 }
 
 func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
@@ -216,6 +219,16 @@ func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	return s.conn.Write(wctx, websocket.MessageText, data)
+}
+
+// deliver sends a frame to the host, never ahead of its welcome.
+func (s *hostSession) deliver(ctx context.Context, payload any) error {
+	select {
+	case <-s.welcomed:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.writeJSON(ctx, payload)
 }
 
 func (s *hostSession) registerPending(deliveryID string) chan webhookAckResult {
@@ -577,6 +590,7 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 		conn:     conn,
 		cancel:   cancel,
 		pending:  map[string]chan webhookAckResult{},
+		welcomed: make(chan struct{}),
 	}
 
 	if !g.attachSession(session) {
@@ -585,11 +599,13 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer g.detachSession(session)
 
-	if err := session.writeJSON(sessionCtx, map[string]any{
+	err = session.writeJSON(sessionCtx, map[string]any{
 		"type":        "welcome",
 		"hostId":      hostID,
 		"connectedAt": g.now().UnixMilli(),
-	}); err != nil {
+	})
+	close(session.welcomed)
+	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "welcome_failed")
 		return
 	}
@@ -901,7 +917,7 @@ func (g *Gateway) ServeHook(w http.ResponseWriter, r *http.Request, entryID stri
 
 	ackDeadline := time.Now().Add(g.ackTimeout)
 	sendCtx, sendCancel := context.WithDeadline(r.Context(), ackDeadline)
-	sendErr := session.writeJSON(sendCtx, payload)
+	sendErr := session.deliver(sendCtx, payload)
 	sendCancel()
 	if sendErr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
