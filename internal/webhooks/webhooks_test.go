@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -764,6 +765,17 @@ func TestWebhookGracePeriodSeparateFromAckTimeout(t *testing.T) {
 		}
 		waitForCount(0)
 	})
+}
+
+// A delivery finds the session as soon as it is attached, which is before its welcome is written.
+func TestDeliverWaitsForTheWelcome(t *testing.T) {
+	s := &hostSession{welcomed: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	// Writing would panic, as the session has no connection.
+	if err := s.deliver(ctx, map[string]string{"type": "webhook"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deliver before the welcome = %v, want the context's error", err)
+	}
 }
 
 func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
