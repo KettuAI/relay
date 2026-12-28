@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KettuAI/relay/internal/private"
@@ -22,6 +23,7 @@ const (
 	reqPrefix      = "req-"
 	activePrefix   = "active-"
 	resPrefix      = "res-"
+	lockPrefix     = "lock-"
 	jsonSuffix     = ".json"
 	offlineLock    = "offline.lock"
 
@@ -234,23 +236,41 @@ func (u *Updater) waitForResult(ctx context.Context, id, activePath, resPath str
 	}
 }
 
+var errOfflineLockLost = errors.New("lost offline update lock to another updater")
+
+type offlineLockHandle struct {
+	ctx     context.Context
+	check   func() error
+	release func()
+}
+
 func (u *Updater) runOfflineUpdate(ctx context.Context, controlDir, id string) (UpdateResult, error) {
 	lockPath := filepath.Join(controlDir, offlineLock)
-	releaseLock, err := u.acquireOfflineLock(ctx, lockPath, id)
+	lock, err := u.acquireOfflineLock(ctx, lockPath, id)
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	defer releaseLock()
+	defer lock.release()
 
 	u.Load()
-	res, err := u.UpdateDetail(ctx)
-	cleanOrphanControlFiles(controlDir, u.getOrphanMaxAge())
-	return res, err
+	res, err := u.updateDetail(lock.ctx, lock.check)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil && lock.check() != nil {
+			return res, errOfflineLockLost
+		}
+		return res, err
+	}
+	if lock.check() == nil {
+		cleanOrphanControlFiles(controlDir, u.getOrphanMaxAge(), u.getAckTimeout())
+	}
+	return res, nil
 }
 
 // acquireOfflineLock takes an exclusive file lock in controlDir so two offline CLI runs never
-// unpack and prune against each other. A stale lock whose heartbeat stopped is recovered safely.
-func (u *Updater) acquireOfflineLock(ctx context.Context, lockPath, id string) (func(), error) {
+// unpack and prune against each other. Ownership is reserved exclusively via O_CREATE|O_EXCL on
+// offline.lock (never overwritten by rename), while heartbeats advance in a per-owner
+// lock-<id>.json file so a stalled previous owner can never clobber a new owner's lock.
+func (u *Updater) acquireOfflineLock(ctx context.Context, lockPath, id string) (offlineLockHandle, error) {
 	poll := u.getPollInterval()
 	staleAfter := u.getStaleTimeout()
 
@@ -261,21 +281,21 @@ func (u *Updater) acquireOfflineLock(ctx context.Context, lockPath, id string) (
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return offlineLockHandle{}, err
 		}
 		ok, err := createOfflineLock(lockPath, id)
 		if err != nil {
-			return nil, err
+			return offlineLockHandle{}, err
 		}
 		if ok {
-			return u.startOfflineLockHeartbeat(lockPath, id), nil
+			return u.startOfflineLockHeartbeat(ctx, lockPath, id), nil
 		}
 
-		marker, exists, err := readAnyActiveMarker(lockPath)
+		marker, exists, err := readOfflineLockState(lockPath)
 		if err != nil {
 			// A corrupted lock file that is not being refreshed is treated as stale after staleAfter.
 			if time.Since(lastProgress) > staleAfter {
-				removeStaleLock(lockPath)
+				removeStaleLock(lockPath, "")
 				lastProgress = time.Now()
 			}
 		} else if !exists {
@@ -285,7 +305,7 @@ func (u *Updater) acquireOfflineLock(ctx context.Context, lockPath, id string) (
 			observedSeq = marker.Seq
 			lastProgress = time.Now()
 		} else if time.Since(lastProgress) > staleAfter {
-			removeStaleLock(lockPath)
+			removeStaleLock(lockPath, observedID)
 			observedID = ""
 			observedSeq = 0
 			lastProgress = time.Now()
@@ -296,10 +316,31 @@ func (u *Updater) acquireOfflineLock(ctx context.Context, lockPath, id string) (
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return offlineLockHandle{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
+}
+
+func offlineHeartbeatPath(lockPath, id string) string {
+	return filepath.Join(filepath.Dir(lockPath), lockPrefix+id+jsonSuffix)
+}
+
+func isOfflineLockOwner(lockPath, id string) bool {
+	marker, exists, err := readAnyActiveMarker(lockPath)
+	return err == nil && exists && marker.ID == id
+}
+
+func readOfflineLockState(lockPath string) (activeMarker, bool, error) {
+	owner, exists, err := readAnyActiveMarker(lockPath)
+	if err != nil || !exists {
+		return activeMarker{}, exists, err
+	}
+	hb, hbExists, hbErr := readActiveMarker(offlineHeartbeatPath(lockPath, owner.ID), owner.ID)
+	if hbErr == nil && hbExists && hb.Seq > owner.Seq {
+		owner.Seq = hb.Seq
+	}
+	return owner, true, nil
 }
 
 func createOfflineLock(lockPath, id string) (bool, error) {
@@ -317,10 +358,18 @@ func createOfflineLock(lockPath, id string) (bool, error) {
 		return false, err
 	}
 	_, werr := f.Write(b)
+	serr := error(nil)
+	if werr == nil {
+		serr = f.Sync()
+	}
 	cerr := f.Close()
 	if werr != nil {
 		os.Remove(lockPath)
 		return false, werr
+	}
+	if serr != nil {
+		os.Remove(lockPath)
+		return false, serr
 	}
 	if cerr != nil {
 		os.Remove(lockPath)
@@ -329,10 +378,13 @@ func createOfflineLock(lockPath, id string) (bool, error) {
 	return true, nil
 }
 
-func (u *Updater) startOfflineLockHeartbeat(lockPath, id string) func() {
-	hbCtx, cancel := context.WithCancel(context.Background())
+func (u *Updater) startOfflineLockHeartbeat(parentCtx context.Context, lockPath, id string) offlineLockHandle {
+	lockCtx, cancelWork := context.WithCancel(parentCtx)
+	hbCtx, cancelHB := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	interval := u.getHeartbeatInterval()
+	hbPath := offlineHeartbeatPath(lockPath, id)
+	var lost atomic.Bool
 
 	go func() {
 		defer close(done)
@@ -344,27 +396,58 @@ func (u *Updater) startOfflineLockHeartbeat(lockPath, id string) func() {
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
+				if !isOfflineLockOwner(lockPath, id) {
+					lost.Store(true)
+					cancelWork()
+					_ = os.Remove(hbPath)
+					return
+				}
 				seq++
 				if b, err := json.Marshal(activeMarker{ID: id, Seq: seq}); err == nil {
-					_ = writeAtomicFile(lockPath, ".lock-*", b)
+					_ = writeAtomicFile(hbPath, ".lock-*", b)
 				}
 			}
 		}
 	}()
 
-	return func() {
-		cancel()
+	check := func() error {
+		if lost.Load() || !isOfflineLockOwner(lockPath, id) {
+			lost.Store(true)
+			cancelWork()
+			return errOfflineLockLost
+		}
+		return nil
+	}
+
+	release := func() {
+		cancelHB()
 		<-done
-		if marker, exists, err := readAnyActiveMarker(lockPath); err == nil && exists && marker.ID == id {
+		cancelWork()
+		_ = os.Remove(hbPath)
+		if isOfflineLockOwner(lockPath, id) {
 			_ = os.Remove(lockPath)
 		}
 	}
+
+	return offlineLockHandle{
+		ctx:     lockCtx,
+		check:   check,
+		release: release,
+	}
 }
 
-func removeStaleLock(lockPath string) {
+func removeStaleLock(lockPath, expectedID string) {
+	if expectedID != "" {
+		if marker, exists, err := readAnyActiveMarker(lockPath); err == nil && (!exists || marker.ID != expectedID) {
+			return
+		}
+	}
 	stalePath := lockPath + ".stale-" + randomSuffix()
 	if err := os.Rename(lockPath, stalePath); err == nil {
 		_ = os.Remove(stalePath)
+	}
+	if expectedID != "" {
+		_ = os.Remove(offlineHeartbeatPath(lockPath, expectedID))
 	}
 }
 
@@ -487,7 +570,7 @@ func (u *Updater) watchTriggers(ctx context.Context, logf func(string, ...any)) 
 					}
 				}
 				if time.Since(lastCleanup) >= cleanupInterval {
-					cleanOrphanControlFiles(controlDir, orphanAge)
+					cleanOrphanControlFiles(controlDir, orphanAge, u.getAckTimeout())
 					lastCleanup = time.Now()
 				}
 			}
@@ -686,20 +769,30 @@ func readAnyActiveMarker(path string) (activeMarker, bool, error) {
 	return m, true, nil
 }
 
-func cleanOrphanControlFiles(controlDir string, maxAge time.Duration) {
+func cleanOrphanControlFiles(controlDir string, maxAge, ackTimeout time.Duration) {
 	entries, err := os.ReadDir(controlDir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-maxAge)
+	activeLockHB := ""
+	if marker, exists, err := readAnyActiveMarker(filepath.Join(controlDir, offlineLock)); err == nil && exists {
+		activeLockHB = lockPrefix + marker.ID + jsonSuffix
+	}
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
+	reqCutoff := now.Add(-max(maxAge, 2*ackTimeout))
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
+		if activeLockHB != "" && name == activeLockHB {
+			continue
+		}
 		if !strings.HasPrefix(name, reqPrefix) &&
 			!strings.HasPrefix(name, activePrefix) &&
 			!strings.HasPrefix(name, resPrefix) &&
+			!strings.HasPrefix(name, lockPrefix) &&
 			!strings.HasPrefix(name, ".req-") &&
 			!strings.HasPrefix(name, ".active-") &&
 			!strings.HasPrefix(name, ".res-") &&
@@ -708,7 +801,14 @@ func cleanOrphanControlFiles(controlDir string, maxAge time.Duration) {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
+		if err != nil {
+			continue
+		}
+		limit := cutoff
+		if strings.HasPrefix(name, reqPrefix) {
+			limit = reqCutoff
+		}
+		if info.ModTime().After(limit) {
 			continue
 		}
 		_ = os.Remove(filepath.Join(controlDir, name))

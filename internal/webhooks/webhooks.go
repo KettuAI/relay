@@ -8,6 +8,7 @@
 package webhooks
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -168,6 +170,7 @@ type Options struct {
 	MaxWaitingPerHost int
 	MaxWaiting        int
 	Now               func() time.Time
+	Logf              func(string, ...any)
 }
 
 type hostKey struct {
@@ -292,6 +295,7 @@ type Gateway struct {
 	maxWaitingPerHost int
 	maxWaiting        int
 	now               func() time.Time
+	logf              func(string, ...any)
 
 	limiter *minuteLimiter
 
@@ -349,6 +353,7 @@ func New(opts Options) (*Gateway, error) {
 		maxWaitingPerHost: opts.MaxWaitingPerHost,
 		maxWaiting:        opts.MaxWaiting,
 		now:               opts.Now,
+		logf:              opts.Logf,
 		limiter:           newMinuteLimiter(),
 		hosts:             map[hostKey]*hostSession{},
 		disconnected:      map[hostKey]time.Time{},
@@ -377,8 +382,25 @@ func (g *Gateway) loadEntries() error {
 		return err
 	}
 	var doc persistedEntries
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("webhooks: corrupt route store %s: %w", g.storePath, err)
+	var parseErr error
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		parseErr = errors.New("unexpected null JSON value")
+	} else {
+		parseErr = json.Unmarshal(raw, &doc)
+	}
+	if parseErr != nil {
+		// Preserve the corrupt file as evidence and start with an empty route table; connected
+		// hosts re-register their full entry set on every welcome frame.
+		aside := corruptAsidePath(g.storePath, g.now().UnixMilli())
+		if renameErr := os.Rename(g.storePath, aside); renameErr == nil {
+			syncDir(filepath.Dir(g.storePath))
+			if g.logf != nil {
+				g.logf("webhooks: corrupt route store %s moved to %s (%v); starting with an empty route table until hosts reconnect", g.storePath, aside, parseErr)
+			}
+		} else if g.logf != nil {
+			g.logf("webhooks: corrupt route store %s (%v, rename to %s failed: %v); starting with an empty route table until hosts reconnect", g.storePath, parseErr, aside, renameErr)
+		}
+		return nil
 	}
 	for id, binding := range doc.Entries {
 		if entryIDPattern.MatchString(id) && hostIDPattern.MatchString(binding.HostID) && binding.Owner != "" {
@@ -388,13 +410,32 @@ func (g *Gateway) loadEntries() error {
 	return nil
 }
 
-func (g *Gateway) saveEntriesLocked() error {
+func corruptAsidePath(basePath string, nowMs int64) string {
+	aside := fmt.Sprintf("%s.corrupt-%d", basePath, nowMs)
+	if _, err := os.Lstat(aside); errors.Is(err, os.ErrNotExist) {
+		return aside
+	}
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s.corrupt-%d-%s", basePath, nowMs, hex.EncodeToString(b))
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
+func (g *Gateway) saveEntriesMapLocked(entries map[string]entryBinding) error {
 	if g.storePath == "" {
 		return nil
 	}
 	doc := persistedEntries{
 		Version: 1,
-		Entries: g.entries,
+		Entries: entries,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -419,10 +460,18 @@ func (g *Gateway) saveEntriesLocked() error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, g.storePath)
+	if err := os.Rename(tmpName, g.storePath); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
 }
 
 // ServeHostWS handles GET /v1/host?hostId=<id> (and /v1/webhooks/host) WebSocket connections.
@@ -685,7 +734,10 @@ func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw
 			seen[id] = struct{}{}
 			unique = append(unique, id)
 		}
-		routed, taken := g.registerEntries(session.key, unique)
+		routed, taken, err := g.registerEntries(session.key, unique)
+		if err != nil {
+			return int(websocket.StatusInternalError), "store_error"
+		}
 		_ = session.writeJSON(ctx, map[string]any{
 			"type":     "webhooks_result",
 			"entryIds": routed,
@@ -714,7 +766,7 @@ func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw
 	}
 }
 
-func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []string, taken []string) {
+func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []string, taken []string, err error) {
 	routed = []string{}
 	taken = []string{}
 	want := make(map[string]struct{}, len(entryIDs))
@@ -726,26 +778,27 @@ func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []stri
 	defer g.mu.Unlock()
 
 	nowMs := g.now().UnixMilli()
+	next := maps.Clone(g.entries)
 	changed := false
 
 	// Remove entries previously registered to this exact (owner, hostID) that are no longer listed.
-	for id, existing := range g.entries {
+	for id, existing := range next {
 		if existing.Owner == key.owner && existing.HostID == key.hostID {
 			if _, keep := want[id]; !keep {
-				delete(g.entries, id)
+				delete(next, id)
 				changed = true
 			}
 		}
 	}
 
 	for _, id := range entryIDs {
-		existing, exists := g.entries[id]
+		existing, exists := next[id]
 		if exists && existing.Owner != key.owner {
 			taken = append(taken, id)
 			continue
 		}
 		if !exists || existing.HostID != key.hostID {
-			g.entries[id] = entryBinding{
+			next[id] = entryBinding{
 				HostID:    key.hostID,
 				Owner:     key.owner,
 				UpdatedAt: nowMs,
@@ -756,9 +809,15 @@ func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []stri
 	}
 
 	if changed {
-		_ = g.saveEntriesLocked()
+		if err := g.saveEntriesMapLocked(next); err != nil {
+			if g.logf != nil {
+				g.logf("webhooks: failed to persist route store %s: %v", g.storePath, err)
+			}
+			return nil, nil, err
+		}
+		g.entries = next
 	}
-	return routed, taken
+	return routed, taken, nil
 }
 
 // ServeHook handles POST|PUT|PATCH /hooks/<entryId>.

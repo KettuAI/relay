@@ -351,3 +351,150 @@ func TestSyncStoreLoadsLegacyIndexWithInvalidItemEntry(t *testing.T) {
 		t.Fatalf("valid item after reload: status=%d body=%q", resp.StatusCode, got)
 	}
 }
+
+func TestSyncStoreCorruptIndexRecoveryViaReset(t *testing.T) {
+	cases := []struct {
+		name    string
+		corrupt []byte
+	}{
+		{"truncated JSON", []byte(`{"version":1,"generation":1,"items":{`)},
+		{"empty file", []byte{}},
+		{"null JSON", []byte("null\n")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			auth := mapAuth{"krk_a": "default", "krk_b": "other"}
+			fixedNow := time.UnixMilli(1700000000123)
+
+			// Seed an item, then corrupt index.json as a crash would.
+			store1, err := New(Options{Dir: dir, Auth: auth, QuotaBytes: 1 << 20, MaxItems: 10, Now: func() time.Time { return fixedNow }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv1 := httptest.NewServer(store1)
+			resp := doReq(t, srv1, http.MethodPut, "/v1/sync/items/memory/item1", "krk_a", []byte("ciphertext-1"), map[string]string{
+				"X-Sync-Schema-Version":   "1",
+				"X-Sync-Vault-Generation": "1",
+			})
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("seed put status = %d", resp.StatusCode)
+			}
+			srv1.Close()
+
+			idxPath := filepath.Join(dir, "default", "index.json")
+			if err := os.WriteFile(idxPath, tc.corrupt, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var logs bytes.Buffer
+			store2, err := New(Options{
+				Dir:        dir,
+				Auth:       auth,
+				QuotaBytes: 1 << 20,
+				MaxItems:   10,
+				Now:        func() time.Time { return fixedNow },
+				Logf:       func(format string, args ...any) { logs.WriteString(strings.TrimSpace(format) + "\n") },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv2 := httptest.NewServer(store2)
+			defer srv2.Close()
+
+			// Read/write endpoints still return 500 with a clear recovery hint (no silent data loss).
+			for _, reqCase := range []struct{ method, path string }{
+				{http.MethodGet, "/v1/sync/status"},
+				{http.MethodGet, "/v1/sync/items"},
+				{http.MethodGet, "/v1/sync/items/memory/item1"},
+				{http.MethodDelete, "/v1/sync/items/memory/item1"},
+			} {
+				r := doReq(t, srv2, reqCase.method, reqCase.path, "krk_a", nil, nil)
+				var out map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&out)
+				r.Body.Close()
+				if r.StatusCode != http.StatusInternalServerError {
+					t.Fatalf("%s %s: status = %d, want 500 (%v)", reqCase.method, reqCase.path, r.StatusCode, out)
+				}
+				msg, _ := out["message"].(string)
+				if !strings.Contains(msg, "index.json") || !strings.Contains(msg, "/v1/sync/reset") {
+					t.Fatalf("%s %s: expected message to name index.json and /v1/sync/reset, got %q", reqCase.method, reqCase.path, msg)
+				}
+			}
+
+			// Wrong HTTP method on /reset returns 405 without touching the corrupt file.
+			rMethod := doReq(t, srv2, http.MethodGet, "/v1/sync/reset", "krk_a", nil, nil)
+			rMethod.Body.Close()
+			if rMethod.StatusCode != http.StatusMethodNotAllowed {
+				t.Fatalf("GET /v1/sync/reset status = %d, want 405", rMethod.StatusCode)
+			}
+
+			// Other namespaces remain unaffected.
+			rOther := doReq(t, srv2, http.MethodGet, "/v1/sync/status", "krk_b", nil, nil)
+			rOther.Body.Close()
+			if rOther.StatusCode != http.StatusOK {
+				t.Fatalf("other namespace status = %d, want 200", rOther.StatusCode)
+			}
+
+			// POST /v1/sync/reset recovers the namespace and preserves the corrupt file aside.
+			rReset := doReq(t, srv2, http.MethodPost, "/v1/sync/reset", "krk_a", nil, nil)
+			var resetOut map[string]any
+			_ = json.NewDecoder(rReset.Body).Decode(&resetOut)
+			rReset.Body.Close()
+			if rReset.StatusCode != http.StatusOK {
+				t.Fatalf("POST /v1/sync/reset status = %d, want 200 (%v)", rReset.StatusCode, resetOut)
+			}
+			if gen := int(resetOut["vaultGeneration"].(float64)); gen != 1 {
+				t.Fatalf("vaultGeneration after corrupt reset = %d, want 1", gen)
+			}
+			if used := int(resetOut["usedBytes"].(float64)); used != 0 {
+				t.Fatalf("usedBytes after corrupt reset = %d, want 0", used)
+			}
+
+			// Corrupt file was preserved with its exact bytes.
+			asidePath := idxPath + ".corrupt-1700000000123"
+			preserved, err := os.ReadFile(asidePath)
+			if err != nil {
+				t.Fatalf("corrupt index was not preserved at %s: %v", asidePath, err)
+			}
+			if !bytes.Equal(preserved, tc.corrupt) {
+				t.Fatalf("preserved corrupt bytes = %q, want %q", preserved, tc.corrupt)
+			}
+			if logs.Len() == 0 {
+				t.Fatal("expected warning log during corrupt index recovery")
+			}
+
+			// Subsequent status, PUT, GET, and restart all succeed cleanly.
+			rStatus := doReq(t, srv2, http.MethodGet, "/v1/sync/status", "krk_a", nil, nil)
+			rStatus.Body.Close()
+			if rStatus.StatusCode != http.StatusOK {
+				t.Fatalf("status after reset = %d, want 200", rStatus.StatusCode)
+			}
+
+			freshPayload := []byte("fresh-ciphertext")
+			rPut := doReq(t, srv2, http.MethodPut, "/v1/sync/items/memory/item2", "krk_a", freshPayload, map[string]string{
+				"X-Sync-Schema-Version":   "1",
+				"X-Sync-Vault-Generation": "1",
+			})
+			rPut.Body.Close()
+			if rPut.StatusCode != http.StatusOK {
+				t.Fatalf("put after reset = %d, want 200", rPut.StatusCode)
+			}
+
+			store3, err := New(Options{Dir: dir, Auth: auth, QuotaBytes: 1 << 20, MaxItems: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv3 := httptest.NewServer(store3)
+			defer srv3.Close()
+			rGet := doReq(t, srv3, http.MethodGet, "/v1/sync/items/memory/item2", "krk_a", nil, nil)
+			got, _ := io.ReadAll(rGet.Body)
+			rGet.Body.Close()
+			if rGet.StatusCode != http.StatusOK || !bytes.Equal(got, freshPayload) {
+				t.Fatalf("get after reload = %d %q, want 200 %q", rGet.StatusCode, got, freshPayload)
+			}
+		})
+	}
+}

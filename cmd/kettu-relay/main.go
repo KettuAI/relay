@@ -216,7 +216,7 @@ func run() error {
 	if cfg.Web {
 		updater.Load()
 	}
-	rt, err := newRelayRuntime(cfg, s.store, updater, version)
+	rt, err := newRelayRuntime(cfg, s.store, updater, version, logf)
 	if err != nil {
 		return err
 	}
