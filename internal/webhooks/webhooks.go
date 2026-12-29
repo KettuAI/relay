@@ -8,6 +8,7 @@
 package webhooks
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -196,10 +198,11 @@ type webhookAckResult struct {
 }
 
 type hostSession struct {
-	key      hostKey
-	identity Identity
-	conn     *websocket.Conn
-	cancel   context.CancelFunc
+	key       hostKey
+	identity  Identity
+	conn      *websocket.Conn
+	transport net.Conn
+	cancel    context.CancelFunc
 	// closing is set when the session is retired (replaced or revoked)
 	// before its close handshake finishes. Application frames from a
 	// closing session are discarded; reads continue only to drain the
@@ -216,12 +219,16 @@ type hostSession struct {
 }
 
 func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.writeJSONLocked(ctx, payload)
+}
+
+func (s *hostSession) writeJSONLocked(ctx context.Context, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	return s.conn.Write(wctx, websocket.MessageText, data)
@@ -229,12 +236,21 @@ func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
 
 // deliver sends a frame to the host, never ahead of its welcome.
 func (s *hostSession) deliver(ctx context.Context, payload any) error {
+	if s.closing.Load() {
+		return net.ErrClosed
+	}
 	select {
 	case <-s.welcomed:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return s.writeJSON(ctx, payload)
+	// Retirement can race both the welcome and a queued write.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closing.Load() {
+		return net.ErrClosed
+	}
+	return s.writeJSONLocked(ctx, payload)
 }
 
 func (s *hostSession) registerPending(deliveryID string) chan webhookAckResult {
@@ -497,6 +513,19 @@ func (g *Gateway) saveEntriesMapLocked(entries map[string]entryBinding) error {
 	return nil
 }
 
+// hostUpgrade retains the underlying socket so forced shutdown can
+// interrupt a close handshake even when it owns the read loop.
+type hostUpgrade struct {
+	http.ResponseWriter
+	transport net.Conn
+}
+
+func (w *hostUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	w.transport = conn
+	return conn, rw, err
+}
+
 // ServeHostWS handles GET /v1/host?hostId=<id> (and /v1/webhooks/host) WebSocket connections.
 func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -541,7 +570,8 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+	upgrade := &hostUpgrade{ResponseWriter: w}
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 		CompressionMode:    websocket.CompressionDisabled,
 	})
@@ -595,12 +625,13 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session := &hostSession{
-		key:      hostKey{owner: identity.Owner, hostID: hostID},
-		identity: identity,
-		conn:     conn,
-		cancel:   cancel,
-		pending:  map[string]chan webhookAckResult{},
-		welcomed: make(chan struct{}),
+		key:       hostKey{owner: identity.Owner, hostID: hostID},
+		identity:  identity,
+		conn:      conn,
+		transport: upgrade.transport,
+		cancel:    cancel,
+		pending:   map[string]chan webhookAckResult{},
+		welcomed:  make(chan struct{}),
 	}
 
 	if !g.attachSession(session) {
@@ -1178,10 +1209,19 @@ func (g *Gateway) Close() {
 			close(ch)
 		}
 	}
+	// CloseNow waits for an in-progress close handshake. On forced
+	// shutdown, interrupt all session reads before waiting on any socket.
+	for _, s := range sessions {
+		s.cancel()
+	}
 	for _, s := range sessions {
 		s.failAllPending("offline")
+		// The handshake can also be reading with its own timeout,
+		// independent of the cancelled session context.
+		if err := s.transport.SetDeadline(time.Now()); err != nil && !errors.Is(err, net.ErrClosed) {
+			_ = s.transport.Close()
+		}
 		_ = s.conn.CloseNow()
-		s.cancel()
 	}
 }
 

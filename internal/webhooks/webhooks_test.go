@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -778,6 +780,25 @@ func TestDeliverWaitsForTheWelcome(t *testing.T) {
 	}
 }
 
+func TestDeliverRejectsRetiredSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &hostSession{welcomed: make(chan struct{})}
+		payload := map[string]string{"type": "webhook"}
+		result := make(chan error, 1)
+		go func() { result <- s.deliver(t.Context(), payload) }()
+		synctest.Wait() // Delivery is waiting for the welcome.
+
+		s.closing.Store(true)
+		if err := s.deliver(t.Context(), payload); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("new delivery = %v, want closed", err)
+		}
+		close(s.welcomed)
+		if err := <-result; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("waiting delivery = %v, want closed", err)
+		}
+	})
+}
+
 func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
 	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
 	gw, err := New(Options{
@@ -1181,7 +1202,14 @@ func TestRevokedHostRetiredSynchronously(t *testing.T) {
 	if !hasBefore || hasAfter {
 		t.Fatalf("revoked peer mutated routes: hasBefore=%v hasAfter=%v", hasBefore, hasAfter)
 	}
-	c.CloseNow()
+
+	// Keep withholding the close reply. Shutdown must interrupt the
+	// handshake instead of waiting for its five-second timeout.
+	start := time.Now()
+	gw.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("shutdown with unresponsive revoked peer took %v", elapsed)
+	}
 }
 
 // A replaced session's in-flight webhooks frame must not clobber the
