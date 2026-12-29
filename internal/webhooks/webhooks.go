@@ -647,7 +647,7 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	})
 	close(session.welcomed)
 	if err != nil {
-		_ = conn.Close(websocket.StatusInternalError, "welcome_failed")
+		g.closeSession(session, websocket.StatusInternalError, "welcome_failed")
 		return
 	}
 
@@ -665,11 +665,11 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if msgType != websocket.MessageText {
-			_ = conn.Close(websocket.StatusCode(CloseBadMessage), "binary_not_supported")
+			g.closeSession(session, websocket.StatusCode(CloseBadMessage), "binary_not_supported")
 			return
 		}
 		if closeCode, reason := g.handleHostFrame(sessionCtx, session, raw); closeCode != 0 {
-			_ = conn.Close(websocket.StatusCode(closeCode), reason)
+			g.closeSession(session, websocket.StatusCode(closeCode), reason)
 			return
 		}
 	}
@@ -702,19 +702,17 @@ func (g *Gateway) keepaliveLoop(ctx context.Context, session *hostSession) {
 		case <-ctx.Done():
 			return
 		case <-expiryC:
+			g.closeSession(session, websocket.StatusCode(CloseUnauthorized), "expired")
+			return
+		case <-ticker.C:
 			if session.closing.Load() {
 				return
 			}
-			_ = session.conn.Close(websocket.StatusCode(CloseUnauthorized), "expired")
-			session.cancel()
-			return
-		case <-ticker.C:
 			pctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := session.conn.Ping(pctx)
 			cancel()
-			if err != nil && !session.closing.Load() {
-				_ = session.conn.Close(websocket.StatusGoingAway, "ping_timeout")
-				session.cancel()
+			if err != nil {
+				g.closeSession(session, websocket.StatusGoingAway, "ping_timeout")
 				return
 			}
 		}
@@ -739,14 +737,7 @@ func (g *Gateway) attachSession(session *hostSession) bool {
 
 	if prev != nil && prev != session {
 		prev.failAllPending("offline")
-		// Cancel only after the close handshake: cancelling the session
-		// context aborts the pending Read and tears the socket down before
-		// the close frame reaches the peer, which then sees a bare EOF.
-		go func(c *websocket.Conn, cancel context.CancelFunc) {
-			_ = c.Close(websocket.StatusCode(CloseReplaced), "replaced")
-			_ = c.CloseNow()
-			cancel()
-		}(prev.conn, prev.cancel)
+		go g.closeRetired(prev, websocket.StatusCode(CloseReplaced), "replaced")
 	}
 	for ch := range waiters {
 		close(ch)
@@ -756,7 +747,6 @@ func (g *Gateway) attachSession(session *hostSession) bool {
 
 func (g *Gateway) detachSession(session *hostSession) {
 	g.mu.Lock()
-	delete(g.closingSessions, session)
 	if g.hosts[session.key] == session {
 		delete(g.hosts, session.key)
 		g.disconnected[session.key] = g.now()
@@ -1130,27 +1120,50 @@ func (g *Gateway) waitForHost(ctx context.Context, key hostKey) *hostSession {
 	return s
 }
 
-// retireLocked marks a session closing and tracks it until its read
-// loop exits. Caller holds g.mu. The close handshake itself runs in a
-// goroutine afterwards; until then the session's frames are discarded.
+// retireLocked removes the current session under g.mu. Only the caller
+// that removes it owns the handshake and must call closeRetired.
 func (g *Gateway) retireLocked(s *hostSession) {
 	s.closing.Store(true)
+	delete(g.hosts, s.key)
+	g.disconnected[s.key] = g.now()
 	g.closingSessions[s] = struct{}{}
+}
+
+// closeSession competes with replacement and revocation under the same lock.
+func (g *Gateway) closeSession(s *hostSession, code websocket.StatusCode, reason string) {
+	g.mu.Lock()
+	if g.hosts[s.key] != s {
+		g.mu.Unlock()
+		return
+	}
+	g.retireLocked(s)
+	g.mu.Unlock()
+
+	s.failAllPending("offline")
+	g.closeRetired(s, code, reason)
+}
+
+func (g *Gateway) closeRetired(s *hostSession, code websocket.StatusCode, reason string) {
+	// The read loop can exit first. Keep the socket visible to Gateway.Close
+	// until the handshake and transport shutdown have both finished.
+	defer func() {
+		g.mu.Lock()
+		delete(g.closingSessions, s)
+		g.mu.Unlock()
+	}()
+	// Cancelling an outstanding Read too early can turn 4409/4401 into EOF.
+	_ = s.conn.Close(code, reason)
+	_ = s.conn.CloseNow()
+	s.cancel()
 }
 
 // RevokeStale disconnects any host socket whose authentication identity has been revoked (e.g. key reset).
 func (g *Gateway) RevokeStale() {
 	g.mu.Lock()
 	var stale []*hostSession
-	for key, s := range g.hosts {
+	for _, s := range g.hosts {
 		if g.auth.IsStale(s.identity) {
-			// Retire synchronously: detach from hosts so new webhook
-			// calls enter the reconnect grace window instead of
-			// selecting the revoked session, and record the
-			// disconnect so a host reconnecting with fresh
-			// credentials within the grace period still gets them.
-			delete(g.hosts, key)
-			g.disconnected[key] = g.now()
+			// New deliveries enter the reconnect grace window immediately.
 			g.retireLocked(s)
 			stale = append(stale, s)
 		}
@@ -1158,13 +1171,7 @@ func (g *Gateway) RevokeStale() {
 	g.mu.Unlock()
 	for _, s := range stale {
 		s.failAllPending("offline")
-		// As in attachSession, cancel after the close handshake so the
-		// peer receives the 4401 frame instead of a bare EOF.
-		go func(c *websocket.Conn, cancel context.CancelFunc) {
-			_ = c.Close(websocket.StatusCode(CloseUnauthorized), "revoked")
-			_ = c.CloseNow()
-			cancel()
-		}(s.conn, s.cancel)
+		go g.closeRetired(s, websocket.StatusCode(CloseUnauthorized), "revoked")
 	}
 }
 

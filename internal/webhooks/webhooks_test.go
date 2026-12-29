@@ -1110,6 +1110,46 @@ func TestReplacedWebhookHostGetsCloseCode(t *testing.T) {
 	}
 }
 
+func TestExpiredHostRetiresBeforeCloseReply(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Deadline: time.Now().Add(-time.Second)}}}
+	gw, err := New(Options{Auth: auth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	c := dialWebhookHost(t, srv, "/v1/host", "expired-host", "krk_1")
+	_ = readJSON(t, ctx, c)
+	// Withhold the close reply until expiry has claimed the session.
+	key := hostKey{owner: "default", hostID: "expired-host"}
+	waitForClosing := func(want int) {
+		t.Helper()
+		for {
+			gw.mu.Lock()
+			online := gw.hosts[key] != nil
+			closing := len(gw.closingSessions)
+			gw.mu.Unlock()
+			if !online && closing == want {
+				return
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("expired host online=%v, closing=%d, want offline with %d closing", online, closing, want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitForClosing(1)
+	_, _, err = c.Read(ctx)
+	if got := int(websocket.CloseStatus(err)); got != CloseUnauthorized {
+		t.Fatalf("expiry close code = %d (%v), want %d", got, err, CloseUnauthorized)
+	}
+	waitForClosing(0)
+}
+
 func TestRevokedWebhookHostGetsCloseCode(t *testing.T) {
 	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
 	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
@@ -1124,12 +1164,21 @@ func TestRevokedWebhookHostGetsCloseCode(t *testing.T) {
 
 	c := dialWebhookHost(t, srv, "/v1/host", "revoke-code-host", "krk_1")
 	_ = readJSON(t, ctx, c)
+	gw.mu.Lock()
+	sess := gw.hosts[hostKey{owner: "default", hostID: "revoke-code-host"}]
+	gw.mu.Unlock()
+	if sess == nil {
+		t.Fatal("session not in hosts")
+	}
 
 	auth.mu.Lock()
 	auth.minGen = 2
 	auth.mu.Unlock()
 	gw.RevokeStale()
 
+	// A ping started before revocation can report its error now. It must
+	// neither claim the close code nor cancel the outstanding handshake.
+	gw.closeSession(sess, websocket.StatusGoingAway, "ping_timeout")
 	_, _, err = c.Read(ctx)
 	if got := int(websocket.CloseStatus(err)); got != CloseUnauthorized {
 		t.Fatalf("revoked webhook host got close code %d (%v), want %d", got, err, CloseUnauthorized)
@@ -1201,6 +1250,15 @@ func TestRevokedHostRetiredSynchronously(t *testing.T) {
 	gw.mu.Unlock()
 	if !hasBefore || hasAfter {
 		t.Fatalf("revoked peer mutated routes: hasBefore=%v hasAfter=%v", hasBefore, hasAfter)
+	}
+
+	// Simulate the read loop exiting before the close goroutine.
+	gw.detachSession(sess)
+	gw.mu.Lock()
+	_, tracked := gw.closingSessions[sess]
+	gw.mu.Unlock()
+	if !tracked {
+		t.Fatal("detach dropped the in-flight close handshake")
 	}
 
 	// Keep withholding the close reply. Shutdown must interrupt the
