@@ -181,7 +181,7 @@ Each computer may have 32 devices connected at once, a message may be up to 64 K
 
 - **What it sees**: the address a connection comes from, a computer's relay id (derived from the computer's public key), and the size and timing of the encrypted messages it passes.
 - **What it does not**: what is in them. The channel is encrypted between the computer and the device, and the computer decides which devices it talks to.
-- **What it keeps**: nothing about connections on disk, and no ids or addresses in its log. On disk it keeps only its access key, its certificates (with the Let's Encrypt account) and a copy of the web client, in a data directory it keeps at mode 0700. It refuses to start when the key file or a private key can be read by other users, or when the data directory belongs to another user.
+- **What it keeps**: nothing about connections on disk, and no ids or addresses in its log. On disk it keeps only its access key, its certificates (with the Let's Encrypt account), a copy of the web client, and when enabled the Bot webhook route cache (`webhooks.json`) and encrypted sync blobs (`sync/`), all in a data directory kept at mode 0700. `webhooks.json` is an automatically rebuilt cache and can be safely deleted (or if damaged, is quarantined on startup and rebuilt as hosts reconnect). If a sync namespace's `index.json` is damaged, `POST /v1/sync/reset` keeps the corrupt copy aside and resets the namespace; the other devices then ask before they sync with it again. It refuses to start when the key file or a private key can be read by other users, or when the data directory belongs to another user.
 
 ## The web client
 

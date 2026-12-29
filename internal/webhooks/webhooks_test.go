@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -764,6 +767,17 @@ func TestWebhookGracePeriodSeparateFromAckTimeout(t *testing.T) {
 	})
 }
 
+// A delivery finds the session as soon as it is attached, which is before its welcome is written.
+func TestDeliverWaitsForTheWelcome(t *testing.T) {
+	s := &hostSession{welcomed: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	// Writing would panic, as the session has no connection.
+	if err := s.deliver(ctx, map[string]string{"type": "webhook"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deliver before the welcome = %v, want the context's error", err)
+	}
+}
+
 func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
 	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
 	gw, err := New(Options{
@@ -848,5 +862,205 @@ func TestWebhookDrainReleasesWaitersWhileKeepingOnlineHosts(t *testing.T) {
 	})
 	if code := <-onlineDone; code != http.StatusAccepted {
 		t.Fatalf("online host during Drain: status = %d, want 202", code)
+	}
+}
+
+func TestWebhookCorruptRouteStoreRecoversOnStartup(t *testing.T) {
+	cases := []struct {
+		name    string
+		corrupt []byte
+	}{
+		{"truncated JSON", []byte(`{"version":1,"entries":{`)},
+		{"empty file", []byte{}},
+		{"null JSON", []byte("null\n")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			storePath := filepath.Join(dir, "webhooks.json")
+			if err := os.WriteFile(storePath, tc.corrupt, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			fixedNow := time.UnixMilli(1700000000456)
+			auth := &fakeAuth{
+				tokens: map[string]Identity{
+					"krk_1": {Owner: "default", Generation: 1},
+				},
+			}
+			var logs bytes.Buffer
+			gw, err := New(Options{
+				Auth:       auth,
+				StorePath:  storePath,
+				AckTimeout: 2 * time.Second,
+				Now:        func() time.Time { return fixedNow },
+				Logf:       func(format string, args ...any) { logs.WriteString(strings.TrimSpace(format) + "\n") },
+			})
+			if err != nil {
+				t.Fatalf("New failed on corrupt route store: %v", err)
+			}
+			defer gw.Close()
+
+			// Entries start empty and corrupt file is preserved aside.
+			gw.mu.Lock()
+			entryCount := len(gw.entries)
+			gw.mu.Unlock()
+			if entryCount != 0 {
+				t.Fatalf("expected empty entries on recovery, got %d", entryCount)
+			}
+			asidePath := storePath + ".corrupt-1700000000456"
+			preserved, err := os.ReadFile(asidePath)
+			if err != nil {
+				t.Fatalf("corrupt store not preserved at %s: %v", asidePath, err)
+			}
+			if !bytes.Equal(preserved, tc.corrupt) {
+				t.Fatalf("preserved bytes = %q, want %q", preserved, tc.corrupt)
+			}
+			if logs.Len() == 0 {
+				t.Fatal("expected warning log when quarantining corrupt route store")
+			}
+
+			// Reconnecting host re-registers routes and rebuilds webhooks.json.
+			srv := httptest.NewServer(gw)
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			hostID := "wh-recover-host"
+			entryID := "entry_recover_12345678"
+			conn := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+			_ = readJSON(t, ctx, conn)
+			writeJSONFrame(t, ctx, conn, map[string]any{"type": "webhooks", "entryIds": []string{entryID}})
+			reg := readJSON(t, ctx, conn)
+			if reg["type"] != "webhooks_result" {
+				t.Fatalf("expected webhooks_result, got %v", reg)
+			}
+
+			// Reloading into a fresh Gateway reads the rebuilt webhooks.json cleanly.
+			gw2, err := New(Options{Auth: auth, StorePath: storePath})
+			if err != nil {
+				t.Fatalf("New after rebuild failed: %v", err)
+			}
+			defer gw2.Close()
+			gw2.mu.Lock()
+			binding, ok := gw2.entries[entryID]
+			gw2.mu.Unlock()
+			if !ok || binding.HostID != hostID || binding.Owner != "default" {
+				t.Fatalf("rebuilt binding missing after reload: ok=%v binding=%+v", ok, binding)
+			}
+		})
+	}
+}
+
+func TestWebhookRegisterEntriesRollsBackOnSaveFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory read-only permissions differ on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0o500 directory permissions")
+	}
+
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "webhooks.json")
+	auth := &fakeAuth{
+		tokens: map[string]Identity{
+			"krk_1": {Owner: "default", Generation: 1},
+		},
+	}
+	var logMu sync.Mutex
+	var logs bytes.Buffer
+	gw, err := New(Options{
+		Auth:       auth,
+		StorePath:  storePath,
+		AckTimeout: 2 * time.Second,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logs.WriteString(strings.TrimSpace(format) + "\n")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	hostID := "wh-savefail-host"
+	initialEntry := "entry_initial_12345678"
+	newEntry := "entry_new_fail_12345678"
+
+	// Register initial entry while directory is writable.
+	c1 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+	_ = readJSON(t, ctx, c1)
+	writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{initialEntry}})
+	if reg := readJSON(t, ctx, c1); reg["type"] != "webhooks_result" {
+		t.Fatalf("initial registration: %v", reg)
+	}
+
+	// Make directory read-only so saveEntriesMapLocked fails.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	// Re-registering the exact same unchanged set does not write and still succeeds.
+	writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{initialEntry}})
+	if reg := readJSON(t, ctx, c1); reg["type"] != "webhooks_result" {
+		t.Fatalf("unchanged re-registration failed: %v", reg)
+	}
+
+	// Attempting to add a new entry (and drop initialEntry) fails persistence:
+	// the gateway must roll back in-memory entries and close the host socket with 1011
+	// instead of acknowledging success.
+	writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{newEntry}})
+	_, _, readErr := c1.Read(ctx)
+	if readErr == nil {
+		t.Fatal("expected host socket to close on route persistence failure")
+	}
+	if status := websocket.CloseStatus(readErr); status != websocket.StatusInternalError {
+		t.Fatalf("close status = %d (%v), want 1011", status, readErr)
+	}
+
+	// In-memory state must match disk: initialEntry preserved, newEntry absent.
+	gw.mu.Lock()
+	_, hasInitial := gw.entries[initialEntry]
+	_, hasNew := gw.entries[newEntry]
+	gw.mu.Unlock()
+	if !hasInitial || hasNew {
+		t.Fatalf("entries did not roll back: hasInitial=%v hasNew=%v", hasInitial, hasNew)
+	}
+
+	resp, err := http.Post(srv.URL+"/hooks/"+newEntry, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unpersisted entry status = %d, want 404", resp.StatusCode)
+	}
+
+	logMu.Lock()
+	logLen := logs.Len()
+	logMu.Unlock()
+	if logLen == 0 {
+		t.Fatal("expected error log on persistence failure")
+	}
+
+	// Once directory permissions are restored, reconnecting and registering succeeds.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c2 := dialWebhookHost(t, srv, "/v1/host", hostID, "krk_1")
+	_ = readJSON(t, ctx, c2)
+	writeJSONFrame(t, ctx, c2, map[string]any{"type": "webhooks", "entryIds": []string{initialEntry, newEntry}})
+	reg := readJSON(t, ctx, c2)
+	if reg["type"] != "webhooks_result" || len(reg["entryIds"].([]any)) != 2 {
+		t.Fatalf("recovery registration failed: %v", reg)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -660,4 +661,244 @@ func TestTriggerOfflineConcurrentSerializesViaLock(t *testing.T) {
 	if updatedCount != 1 {
 		t.Fatalf("expected exactly 1 offline run to download and update, got %d (%+v)", updatedCount, results)
 	}
+}
+
+func TestOfflineLockHeartbeatDoesNotOverwriteTakeover(t *testing.T) {
+	webDir := filepath.Join(t.TempDir(), "web")
+	controlDir := filepath.Join(webDir, controlDirName)
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(controlDir, offlineLock)
+	idA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	idB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// Owner A acquires the lock and starts heartbeating.
+	uA := &Updater{
+		Dir:               webDir,
+		pollInterval:      5 * time.Millisecond,
+		heartbeatInterval: 10 * time.Millisecond,
+		staleTimeout:      40 * time.Millisecond,
+	}
+	lockA, err := uA.acquireOfflineLock(context.Background(), lockPath, idA)
+	if err != nil {
+		t.Fatalf("acquire lock A: %v", err)
+	}
+	defer lockA.release()
+
+	// Wait for A's heartbeat to advance in its per-owner heartbeat file.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, exists, err := readOfflineLockState(lockPath); err == nil && exists && m.ID == idA && m.Seq >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	m, exists, err := readOfflineLockState(lockPath)
+	if err != nil || !exists || m.ID != idA || m.Seq < 2 {
+		t.Fatalf("A's heartbeat did not advance: m=%+v exists=%v err=%v", m, exists, err)
+	}
+
+	// Simulate stale takeover by B while A's heartbeat goroutine is still running.
+	removeStaleLock(lockPath, idA)
+	uB := &Updater{
+		Dir:               webDir,
+		pollInterval:      5 * time.Millisecond,
+		heartbeatInterval: 10 * time.Millisecond,
+		staleTimeout:      40 * time.Millisecond,
+	}
+	lockB, err := uB.acquireOfflineLock(context.Background(), lockPath, idB)
+	if err != nil {
+		t.Fatalf("acquire lock B: %v", err)
+	}
+
+	// Let several of A's heartbeat intervals pass: A must detect lock loss, cancel its context,
+	// and never overwrite B's offline.lock.
+	select {
+	case <-lockA.ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("A's lock context was not cancelled after B took over")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	owner, exists, err := readAnyActiveMarker(lockPath)
+	if err != nil || !exists || owner.ID != idB {
+		t.Fatalf("B's lock was clobbered: owner=%+v exists=%v err=%v", owner, exists, err)
+	}
+	if err := lockA.check(); !errors.Is(err, errOfflineLockLost) {
+		t.Fatalf("lockA.check() = %v, want errOfflineLockLost", err)
+	}
+
+	// Releasing A must not remove B's offline.lock.
+	lockA.release()
+	owner, exists, err = readAnyActiveMarker(lockPath)
+	if err != nil || !exists || owner.ID != idB {
+		t.Fatalf("A's release removed or corrupted B's lock: owner=%+v exists=%v err=%v", owner, exists, err)
+	}
+
+	// Releasing B cleans up offline.lock and B's heartbeat file.
+	lockB.release()
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline.lock remained after B release: %v", err)
+	}
+	if _, err := os.Stat(offlineHeartbeatPath(lockPath, idB)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("B's heartbeat file remained after B release: %v", err)
+	}
+}
+
+func TestOfflineLockLiveHeartbeatPreventsFalseTakeover(t *testing.T) {
+	webDir := filepath.Join(t.TempDir(), "web")
+	controlDir := filepath.Join(webDir, controlDirName)
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(controlDir, offlineLock)
+	idA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	idB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	uA := &Updater{
+		Dir:               webDir,
+		pollInterval:      5 * time.Millisecond,
+		heartbeatInterval: 15 * time.Millisecond,
+		staleTimeout:      60 * time.Millisecond,
+	}
+	lockA, err := uA.acquireOfflineLock(context.Background(), lockPath, idA)
+	if err != nil {
+		t.Fatalf("acquire lock A: %v", err)
+	}
+
+	uB := &Updater{
+		Dir:               webDir,
+		pollInterval:      5 * time.Millisecond,
+		heartbeatInterval: 15 * time.Millisecond,
+		staleTimeout:      60 * time.Millisecond,
+	}
+	bAcquired := make(chan offlineLockHandle, 1)
+	bErr := make(chan error, 1)
+	go func() {
+		h, err := uB.acquireOfflineLock(context.Background(), lockPath, idB)
+		if err != nil {
+			bErr <- err
+			return
+		}
+		bAcquired <- h
+	}()
+
+	// Hold A across more than 2x staleTimeout: active per-owner heartbeats must keep B waiting.
+	time.Sleep(160 * time.Millisecond)
+	select {
+	case err := <-bErr:
+		t.Fatalf("B failed while waiting: %v", err)
+	case lockB := <-bAcquired:
+		lockB.release()
+		t.Fatal("B stole A's lock while A's heartbeat was active")
+	default:
+	}
+
+	lockA.release()
+	select {
+	case err := <-bErr:
+		t.Fatalf("B failed after A release: %v", err)
+	case lockB := <-bAcquired:
+		lockB.release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("B did not acquire lock after A released it")
+	}
+}
+
+func TestOfflineUpdateAbortsBeforeCommitWhenLockLost(t *testing.T) {
+	g := newGitHub(t)
+	archiveV30 := pageTarball(t, "v0.1.30")
+	g.publish("v0.1.30", archiveV30)
+	webDir := filepath.Join(t.TempDir(), "web")
+
+	blockA := make(chan struct{})
+	aDownloadStarted := make(chan struct{}, 1)
+	var gateActive atomic.Bool
+	gateActive.Store(true)
+
+	origHandler := g.server.Config.Handler
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/download/"+Archive && gateActive.CompareAndSwap(true, false) {
+			aDownloadStarted <- struct{}{}
+			// Wait until released, then serve v0.1.30's original archive bytes so checksum and
+			// unpack succeed and the update reaches the beforeCommit lock ownership check.
+			<-blockA
+			_, _ = w.Write(archiveV30)
+			return
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+
+	controlDir := filepath.Join(webDir, controlDirName)
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(controlDir, offlineLock)
+	idA := "11111111111111111111111111111111"
+	idB := "22222222222222222222222222222222"
+
+	// Give A a long heartbeatInterval so it mimics a stalled heartbeat while blocked in download.
+	uA := fastUpdater(g, webDir)
+	uA.heartbeatInterval = time.Hour
+	uA.staleTimeout = 40 * time.Millisecond
+
+	aErrCh := make(chan error, 1)
+	go func() {
+		_, err := uA.runOfflineUpdate(context.Background(), controlDir, idA)
+		aErrCh <- err
+	}()
+
+	select {
+	case <-aDownloadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("updater A did not start downloading")
+	}
+
+	// Publish v0.1.32 and let updater B take over the stale lock and finish its update.
+	g.publish("v0.1.32", pageTarball(t, "v0.1.32"))
+	uB := fastUpdater(g, webDir)
+	uB.pollInterval = 5 * time.Millisecond
+	uB.staleTimeout = 40 * time.Millisecond
+	uB.heartbeatInterval = 10 * time.Millisecond
+	resB, err := uB.runOfflineUpdate(context.Background(), controlDir, idB)
+	if err != nil {
+		close(blockA)
+		t.Fatalf("updater B failed: %v", err)
+	}
+	if !resB.Updated || resB.To != "v0.1.32" {
+		close(blockA)
+		t.Fatalf("unexpected B result: %+v", resB)
+	}
+
+	// Seed a synthetic marker or leave lock absent; either way A no longer owns offline.lock.
+	// Unblock A's download: A must abort at beforeCommit without overwriting current or pruning B.
+	close(blockA)
+	aErr := <-aErrCh
+	if !errors.Is(aErr, errOfflineLockLost) {
+		t.Fatalf("updater A error = %v, want errOfflineLockLost", aErr)
+	}
+
+	// Verify B's v0.1.32 copy is still active and intact on disk.
+	verify := &Updater{Dir: webDir}
+	verify.Load()
+	dir, tag := verify.Current()
+	if tag != "v0.1.32" || dir == "" {
+		t.Fatalf("current copy corrupted after A aborted: dir=%q tag=%q", dir, tag)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "index.html"))
+	if err != nil || !strings.Contains(string(raw), "v0.1.32") {
+		t.Fatalf("B's index.html missing or overwritten: err=%v body=%q", err, raw)
+	}
+
+	// Also verify a manually-seeded stale lock from an older format still recovers cleanly.
+	seed, _ := json.Marshal(activeMarker{ID: idA, Seq: 1})
+	if err := os.WriteFile(lockPath, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockC, err := uB.acquireOfflineLock(context.Background(), lockPath, idB)
+	if err != nil {
+		t.Fatalf("recover legacy stale lock: %v", err)
+	}
+	lockC.release()
 }

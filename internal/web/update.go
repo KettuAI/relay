@@ -170,6 +170,10 @@ func (u *Updater) Update(ctx context.Context) (bool, error) {
 
 // UpdateDetail performs Update and returns the release tags before and after the check.
 func (u *Updater) UpdateDetail(ctx context.Context) (UpdateResult, error) {
+	return u.updateDetail(ctx, nil)
+}
+
+func (u *Updater) updateDetail(ctx context.Context, beforeCommit func() error) (UpdateResult, error) {
 	if err := u.acquire(ctx); err != nil {
 		_, tag := u.Current()
 		return UpdateResult{From: tag, To: tag}, err
@@ -177,7 +181,7 @@ func (u *Updater) UpdateDetail(ctx context.Context) (UpdateResult, error) {
 	defer u.release()
 
 	_, before := u.Current()
-	updated, err := u.updateUnlocked(ctx)
+	updated, err := u.updateUnlocked(ctx, beforeCommit)
 	_, after := u.Current()
 	return UpdateResult{
 		Updated: updated,
@@ -186,12 +190,12 @@ func (u *Updater) UpdateDetail(ctx context.Context) (UpdateResult, error) {
 	}, err
 }
 
-func (u *Updater) updateUnlocked(ctx context.Context) (bool, error) {
-	ok, err := u.updateFrom(ctx, u.fromGitHub)
-	if err == nil || errors.Is(err, ErrNoClient) {
+func (u *Updater) updateUnlocked(ctx context.Context, beforeCommit func() error) (bool, error) {
+	ok, err := u.updateFrom(ctx, u.fromGitHub, beforeCommit)
+	if err == nil || errors.Is(err, ErrNoClient) || errors.Is(err, errOfflineLockLost) || ctx.Err() != nil {
 		return ok, err
 	}
-	ok, mirrorErr := u.updateFrom(ctx, u.fromMirror)
+	ok, mirrorErr := u.updateFrom(ctx, u.fromMirror, beforeCommit)
 	if mirrorErr != nil {
 		return false, fmt.Errorf("%w; and from the download service: %w", err, mirrorErr)
 	}
@@ -243,7 +247,7 @@ func (u *Updater) fromMirror(ctx context.Context) (string, string, string, error
 	return m[1], files + Archive, files + Checksums, nil
 }
 
-func (u *Updater) updateFrom(ctx context.Context, find latest) (bool, error) {
+func (u *Updater) updateFrom(ctx context.Context, find latest, beforeCommit func() error) (bool, error) {
 	tag, archiveURL, sumsURL, err := find(ctx)
 	if err != nil {
 		return false, err
@@ -284,6 +288,12 @@ func (u *Updater) updateFrom(ctx context.Context, find latest) (bool, error) {
 	if err := os.WriteFile(filepath.Join(root, ".release"), []byte(tag+"\n"), 0o600); err != nil {
 		os.RemoveAll(dir)
 		return false, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			os.RemoveAll(dir)
+			return false, err
+		}
 	}
 	stored, _ := filepath.Rel(u.Dir, root)
 	if err := writeAtomic(filepath.Join(u.Dir, currentFile), []byte(filepath.ToSlash(stored)+"\n")); err != nil {
@@ -649,10 +659,18 @@ func clientRoot(dir string) (string, error) {
 }
 
 func writeAtomic(name string, data []byte) error {
-	return writeAtomicFile(name, ".current-*", data)
+	if err := writeAtomicFileSync(name, ".current-*", data, true); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(name))
+	return nil
 }
 
 func writeAtomicFile(name, pattern string, data []byte) error {
+	return writeAtomicFileSync(name, pattern, data, false)
+}
+
+func writeAtomicFileSync(name, pattern string, data []byte, fsync bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(name), pattern)
 	if err != nil {
 		return err
@@ -666,10 +684,25 @@ func writeAtomicFile(name, pattern string, data []byte) error {
 		tmp.Close()
 		return err
 	}
+	if fsync {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), name)
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func or(v, fallback string) string {

@@ -408,7 +408,7 @@ func TestShutdownServers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rt, err := newRelayRuntime(cfg, store, nil, "test")
+		rt, err := newRelayRuntime(cfg, store, nil, "test", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
