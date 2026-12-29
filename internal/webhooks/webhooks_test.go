@@ -1,9 +1,11 @@
 package webhooks
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1086,6 +1088,267 @@ func TestWebhookRegisterEntriesRollsBackOnSaveFailure(t *testing.T) {
 	}
 }
 
+// A net.Pipe write completes only when the peer reads it. Together with
+// synctest.Wait this lets a test hold the close frame in flight while the
+// server consumes an application frame, without sleeps or production hooks.
+type hostPipe struct {
+	*httptest.ResponseRecorder
+	gw             *Gateway
+	client, server net.Conn
+	upgraded, done chan struct{}
+}
+
+func (p *hostPipe) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(p.upgraded)
+	return p.server, bufio.NewReadWriter(bufio.NewReader(p.server), bufio.NewWriter(p.server)), nil
+}
+
+func (p *hostPipe) RoundTrip(r *http.Request) (*http.Response, error) {
+	go func() {
+		defer close(p.done)
+		p.gw.ServeHostWS(p, r)
+	}()
+	select {
+	case <-p.upgraded:
+		resp := p.Result()
+		resp.Body = p.client
+		return resp, nil
+	case <-p.done:
+		return p.Result(), nil
+	}
+}
+
+func newPipeGateway(t *testing.T) *Gateway {
+	t.Helper()
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{Auth: auth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.Close)
+	return gw
+}
+
+func openHostPipe(t *testing.T, gw *Gateway, hostID string, header http.Header) (*websocket.Conn, *hostPipe) {
+	t.Helper()
+	client, server := net.Pipe()
+	p := &hostPipe{
+		ResponseRecorder: httptest.NewRecorder(),
+		gw:               gw,
+		client:           client,
+		server:           server,
+		upgraded:         make(chan struct{}),
+		done:             make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	c, _, err := websocket.Dial(t.Context(), "ws://pipe/v1/host?hostId="+hostID, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: p},
+		HTTPHeader: header,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.CloseNow() })
+	return c, p
+}
+
+func dialHostPipe(t *testing.T, gw *Gateway, hostID string) (*websocket.Conn, *hostPipe) {
+	t.Helper()
+	c, p := openHostPipe(t, gw, hostID, http.Header{"Authorization": {"Bearer krk_1"}})
+	if msg := readJSON(t, t.Context(), c); msg["type"] != "welcome" {
+		t.Fatalf("expected welcome, got %v", msg)
+	}
+	synctest.Wait()
+	return c, p
+}
+
+type failedHijacker struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (w failedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, nil, net.ErrClosed
+}
+
+func TestHostUpgrade(t *testing.T) {
+	w := httptest.NewRecorder()
+	upgrade := &hostUpgrade{ResponseWriter: w}
+	if err := http.NewResponseController(upgrade).Flush(); err != nil || !w.Flushed {
+		t.Fatalf("wrapped writer did not flush: %v", err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	upgrade.ResponseWriter = failedHijacker{w, server}
+	if _, _, err := upgrade.Hijack(); !errors.Is(err, net.ErrClosed) || upgrade.transport != nil {
+		t.Fatalf("failed hijack retained transport=%v, err=%v", upgrade.transport != nil, err)
+	}
+}
+
+func TestHostUpgradeWithoutHijacker(t *testing.T) {
+	gw := newPipeGateway(t)
+	r := httptest.NewRequest(http.MethodGet, "/v1/host?hostId=no-hijack", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	r.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(make([]byte, 16)))
+	w := httptest.NewRecorder()
+	gw.ServeHostWS(w, r)
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("non-hijackable writer returned %d, want 501", w.Code)
+	}
+}
+
+func TestGatewayCloseDuringAuthentication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		_, p := openHostPipe(t, gw, "auth-pending", nil)
+		synctest.Wait()
+		start := time.Now()
+		gw.Close()
+		synctest.Wait()
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("shutdown waited %v for first-frame authentication", elapsed)
+		}
+		select {
+		case <-p.done:
+		default:
+			t.Fatal("shutdown left first-frame authentication blocked")
+		}
+	})
+}
+
+func TestReadErrorReleasesTransport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		_, p := dialHostPipe(t, gw, "read-error")
+		if err := p.client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// Fail the server read without closing either end of the pipe.
+		if err := p.server.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		<-p.done
+		var b [1]byte
+		if _, err := p.client.Read(b[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after handler exit, got %v", err)
+		}
+	})
+}
+
+func TestReadHandlerWaitsForRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		c, p := dialHostPipe(t, gw, "retiring-host")
+		// Pause between claiming retirement and running the close goroutine.
+		gw.mu.Lock()
+		s := gw.hosts[hostKey{owner: "default", hostID: "retiring-host"}]
+		gw.retireLocked(s)
+		gw.mu.Unlock()
+		// An error can now end the read loop. Only the owner should cancel.
+		if err := c.CloseNow(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-p.done:
+			t.Fatal("handler returned before the retirement owner finished")
+		default:
+		}
+		gw.finishClose(s, CloseReplaced, "replaced")
+		<-p.done
+	})
+}
+
+func TestRetiredSessionRejectsReplies(t *testing.T) {
+	s := &hostSession{pending: make(map[string]chan webhookAckResult)}
+	pending := s.registerPending("in-flight")
+	s.closing.Store(true)
+	if err := s.writeJSON(t.Context(), map[string]string{"type": "pong"}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("retired pong write = %v, want closed", err)
+	}
+	// An ack decoded before retirement cannot preempt failAllPending.
+	s.resolvePending("in-flight", webhookAckResult{status: "accepted"})
+	s.failAllPending("offline")
+	if res := <-pending; res.status != "offline" {
+		t.Fatalf("retired ack status = %q, want offline", res.status)
+	}
+}
+
+func TestGatewayCloseWithoutTransport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		_, p := dialHostPipe(t, gw, "no-transport")
+		gw.mu.Lock()
+		gw.hosts[hostKey{owner: "default", hostID: "no-transport"}].transport = nil
+		gw.mu.Unlock()
+		gw.Close()
+		<-p.done
+	})
+}
+
+func withholdCloseReply(t *testing.T, gw *Gateway, authenticated bool) *hostPipe {
+	t.Helper()
+	var c *websocket.Conn
+	var p *hostPipe
+	if authenticated {
+		c, p = dialHostPipe(t, gw, "binary-host")
+	} else {
+		c, p = openHostPipe(t, gw, "binary-host", nil)
+	}
+	if err := c.Write(t.Context(), websocket.MessageBinary, []byte("invalid")); err != nil {
+		t.Fatal(err)
+	}
+	// Read the unmasked close frame directly so the client doesn't
+	// reply. The handler is now in Conn.Close, not Conn.Read.
+	var frame [128]byte
+	n, err := p.client.Read(frame[:])
+	if err != nil || n < 4 || frame[0] != 0x88 || binary.BigEndian.Uint16(frame[2:4]) != CloseBadMessage {
+		t.Fatalf("expected binary_not_supported close, got %x, %v", frame[:n], err)
+	}
+	synctest.Wait()
+	select {
+	case <-p.done:
+		t.Fatal("handler exited before the close reply")
+	default:
+	}
+	return p
+}
+
+func TestPartialFrameDuringHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		p := withholdCloseReply(t, gw, false)
+		// The peer sends a masked text header but stalls before the payload.
+		if _, err := p.client.Write([]byte{0x81, 0x81, 1, 2, 3, 4}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-p.done:
+		case <-time.After(2 * writeTimeout):
+			t.Fatal("partial frame kept the retirement handshake alive")
+		}
+	})
+}
+
+func TestGatewayCloseInterruptsHandshakeRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		p := withholdCloseReply(t, gw, true)
+		start := time.Now()
+		gw.Close()
+		<-p.done
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("shutdown waited %v for the close reply", elapsed)
+		}
+	})
+}
+
 func TestReplacedWebhookHostGetsCloseCode(t *testing.T) {
 	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
 	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
@@ -1111,43 +1374,29 @@ func TestReplacedWebhookHostGetsCloseCode(t *testing.T) {
 }
 
 func TestExpiredHostRetiresBeforeCloseReply(t *testing.T) {
-	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Deadline: time.Now().Add(-time.Second)}}}
-	gw, err := New(Options{Auth: auth})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gw.Close()
-	srv := httptest.NewServer(gw)
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-
-	c := dialWebhookHost(t, srv, "/v1/host", "expired-host", "krk_1")
-	_ = readJSON(t, ctx, c)
-	// Withhold the close reply until expiry has claimed the session.
-	key := hostKey{owner: "default", hostID: "expired-host"}
-	waitForClosing := func(want int) {
-		t.Helper()
-		for {
-			gw.mu.Lock()
-			online := gw.hosts[key] != nil
-			closing := len(gw.closingSessions)
-			gw.mu.Unlock()
-			if !online && closing == want {
-				return
-			}
-			if ctx.Err() != nil {
-				t.Fatalf("expired host online=%v, closing=%d, want offline with %d closing", online, closing, want)
-			}
-			time.Sleep(time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		gw.auth.(*fakeAuth).tokens["krk_1"] = Identity{Owner: "default", Deadline: time.Now().Add(time.Second)}
+		c, _ := dialHostPipe(t, gw, "expired-host")
+		// Advance the virtual clock to expiry without reading the close.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		gw.mu.Lock()
+		online, tracked := len(gw.hosts), len(gw.sessions)
+		gw.mu.Unlock()
+		if online != 0 || tracked != 1 {
+			t.Fatalf("expiry left %d online, %d tracked; want 0, 1", online, tracked)
 		}
-	}
-	waitForClosing(1)
-	_, _, err = c.Read(ctx)
-	if got := int(websocket.CloseStatus(err)); got != CloseUnauthorized {
-		t.Fatalf("expiry close code = %d (%v), want %d", got, err, CloseUnauthorized)
-	}
-	waitForClosing(0)
+		if _, _, err := c.Read(t.Context()); int(websocket.CloseStatus(err)) != CloseUnauthorized {
+			t.Fatalf("expected expiry close %d, got %v", CloseUnauthorized, err)
+		}
+		synctest.Wait()
+		gw.mu.Lock()
+		defer gw.mu.Unlock()
+		if len(gw.sessions) != 0 {
+			t.Fatal("session still tracked after close reply")
+		}
+	})
 }
 
 func TestRevokedWebhookHostGetsCloseCode(t *testing.T) {
@@ -1185,132 +1434,207 @@ func TestRevokedWebhookHostGetsCloseCode(t *testing.T) {
 	}
 }
 
-// A revoked peer that withholds its Close reply must be retired
-// synchronously: detached from hosts, pending deliveries failed, and
-// frames it sends during the close handshake must not mutate routes.
-func TestRevokedHostRetiredSynchronously(t *testing.T) {
-	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
-	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+func TestWebhookWaitsForReconnectDuringRevocation(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{
+		"krk_1": {Owner: "default", Generation: 1},
+		"krk_2": {Owner: "default", Generation: 2},
+	}}
+	gw, err := New(Options{Auth: auth})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer gw.Close()
 	srv := httptest.NewServer(gw)
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 
-	c := dialWebhookHost(t, srv, "/v1/host", "revoke-retire-host", "krk_1")
-	_ = readJSON(t, ctx, c)
-	writeJSONFrame(t, ctx, c, map[string]any{"type": "webhooks", "entryIds": []string{"entry_before_revoke_1"}})
-	if reg := readJSON(t, ctx, c); reg["type"] != "webhooks_result" {
+	const host, entry = "reconnect-host", "entry_reconnect_revoke"
+	old := dialWebhookHost(t, srv, "/v1/host", host, "krk_1")
+	_ = readJSON(t, ctx, old)
+	writeJSONFrame(t, ctx, old, map[string]any{"type": "webhooks", "entryIds": []string{entry}})
+	if reg := readJSON(t, ctx, old); reg["type"] != "webhooks_result" {
 		t.Fatalf("initial registration: %v", reg)
 	}
-
-	// Park a pending delivery on the session.
-	gw.mu.Lock()
-	sess := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
-	gw.mu.Unlock()
-	if sess == nil {
-		t.Fatal("session not in hosts")
-	}
-	pending := sess.registerPending("delivery-1")
-
 	auth.mu.Lock()
 	auth.minGen = 2
 	auth.mu.Unlock()
 	gw.RevokeStale()
 
-	// Immediately detached, before any close handshake completes.
-	gw.mu.Lock()
-	_, stillHost := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
-	gw.mu.Unlock()
-	if stillHost {
-		t.Fatal("revoked session still in hosts after RevokeStale")
+	// Don't read the old connection's close frame until the delivery finishes.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/hooks/"+entry, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case res := <-pending:
-		if res.status != "offline" {
-			t.Fatalf("pending status = %q, want offline", res.status)
+	result := make(chan int, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Errorf("POST webhook: %v", err)
+			result <- 0
+			return
 		}
-	case <-time.After(time.Second):
-		t.Fatal("pending delivery not failed by RevokeStale")
+		resp.Body.Close()
+		result <- resp.StatusCode
+	}()
+	key := hostKey{owner: "default", hostID: host}
+	for {
+		gw.mu.Lock()
+		waiting := len(gw.waiters[key]) == 1 && len(gw.sessions) == 1
+		gw.mu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case code := <-result:
+			t.Fatalf("POST returned %d before reconnect", code)
+		case <-ctx.Done():
+			t.Fatal("POST did not enter the reconnect grace period")
+		case <-time.After(time.Millisecond):
+		}
 	}
+	fresh := dialWebhookHost(t, srv, "/v1/host", host, "krk_2")
+	if welcome := readJSON(t, ctx, fresh); welcome["type"] != "welcome" {
+		t.Fatalf("expected welcome first, got %v", welcome)
+	}
+	msg := readJSON(t, ctx, fresh)
+	if msg["type"] != "webhook" || msg["entryId"] != entry {
+		t.Fatalf("unexpected delivery: %v", msg)
+	}
+	writeJSONFrame(t, ctx, fresh, map[string]any{"type": "webhook_ack", "deliveryId": msg["deliveryId"], "status": "accepted"})
+	if code := <-result; code != http.StatusAccepted {
+		t.Fatalf("POST status = %d, want 202", code)
+	}
+	if _, _, err := old.Read(ctx); int(websocket.CloseStatus(err)) != CloseUnauthorized {
+		t.Fatalf("expected revoked close %d, got %v", CloseUnauthorized, err)
+	}
+}
 
-	// The peer has not read the close frame; a webhooks frame sent now
-	// must not mutate the route table.
-	raw, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{"entry_after_revoke_1"}})
-	wctx, wcancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	_ = c.Write(wctx, websocket.MessageText, raw)
-	wcancel()
-	time.Sleep(200 * time.Millisecond)
-	gw.mu.Lock()
-	_, hasBefore := gw.entries["entry_before_revoke_1"]
-	_, hasAfter := gw.entries["entry_after_revoke_1"]
-	gw.mu.Unlock()
-	if !hasBefore || hasAfter {
-		t.Fatalf("revoked peer mutated routes: hasBefore=%v hasAfter=%v", hasBefore, hasAfter)
-	}
+// A revoked peer that withholds its Close reply must be retired
+// synchronously: detached from hosts, pending deliveries failed, and
+// frames it sends during the close handshake must not mutate routes.
+func TestRevokedHostRetiredSynchronously(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+		gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gw.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
 
-	// Simulate the read loop exiting before the close goroutine.
-	gw.detachSession(sess)
-	gw.mu.Lock()
-	_, tracked := gw.closingSessions[sess]
-	gw.mu.Unlock()
-	if !tracked {
-		t.Fatal("detach dropped the in-flight close handshake")
-	}
+		c, p := dialHostPipe(t, gw, "revoke-retire-host")
+		writeJSONFrame(t, ctx, c, map[string]any{"type": "webhooks", "entryIds": []string{"entry_before_revoke_1"}})
+		if reg := readJSON(t, ctx, c); reg["type"] != "webhooks_result" {
+			t.Fatalf("initial registration: %v", reg)
+		}
 
-	// Keep withholding the close reply. Shutdown must interrupt the
-	// handshake instead of waiting for its five-second timeout.
-	start := time.Now()
-	gw.Close()
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("shutdown with unresponsive revoked peer took %v", elapsed)
-	}
+		// Park a pending delivery on the session.
+		gw.mu.Lock()
+		sess := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
+		gw.mu.Unlock()
+		if sess == nil {
+			t.Fatal("session not in hosts")
+		}
+		pending := sess.registerPending("delivery-1")
+
+		auth.mu.Lock()
+		auth.minGen = 2
+		auth.mu.Unlock()
+		gw.RevokeStale()
+
+		// Immediately detached, before any close handshake completes.
+		gw.mu.Lock()
+		_, stillHost := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
+		gw.mu.Unlock()
+		if stillHost {
+			t.Fatal("revoked session still in hosts after RevokeStale")
+		}
+		select {
+		case res := <-pending:
+			if res.status != "offline" {
+				t.Fatalf("pending status = %q, want offline", res.status)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("pending delivery not failed by RevokeStale")
+		}
+
+		// The peer has not read the close frame; a webhooks frame sent now
+		// must not mutate the route table.
+		synctest.Wait()
+		writeJSONFrame(t, ctx, c, map[string]any{"type": "webhooks", "entryIds": []string{"entry_after_revoke_1"}})
+		synctest.Wait()
+		select {
+		case <-p.done:
+			t.Fatal("handler cancelled the session before the close frame was read")
+		default:
+		}
+		gw.mu.Lock()
+		_, hasBefore := gw.entries["entry_before_revoke_1"]
+		_, hasAfter := gw.entries["entry_after_revoke_1"]
+		gw.mu.Unlock()
+		if !hasBefore || hasAfter {
+			t.Fatalf("revoked peer mutated routes: hasBefore=%v hasAfter=%v", hasBefore, hasAfter)
+		}
+
+		gw.mu.Lock()
+		_, tracked := gw.sessions[sess]
+		gw.mu.Unlock()
+		if !tracked {
+			t.Fatal("lost track of the in-flight close handshake")
+		}
+
+		// Keep withholding the close reply. Shutdown must interrupt the
+		// handshake instead of waiting for its five-second timeout.
+		start := time.Now()
+		gw.Close()
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("shutdown with unresponsive revoked peer took %v", elapsed)
+		}
+	})
 }
 
 // A replaced session's in-flight webhooks frame must not clobber the
 // replacement session's routes (they share the same host key).
 func TestReplacedHostCannotClobberRoutes(t *testing.T) {
-	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
-	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gw.Close()
-	srv := httptest.NewServer(gw)
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		gw := newPipeGateway(t)
+		ctx := t.Context()
 
-	c1 := dialWebhookHost(t, srv, "/v1/host", "replace-clobber-host", "krk_1")
-	_ = readJSON(t, ctx, c1)
-	writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
-	if reg := readJSON(t, ctx, c1); reg["type"] != "webhooks_result" {
-		t.Fatalf("c1 registration: %v", reg)
-	}
+		c1, _ := dialHostPipe(t, gw, "replace-clobber-host")
+		key := hostKey{owner: "default", hostID: "replace-clobber-host"}
+		gw.mu.Lock()
+		old := gw.hosts[key]
+		gw.mu.Unlock()
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
+		if reg := readJSON(t, ctx, c1); reg["type"] != "webhooks_result" {
+			t.Fatalf("c1 registration: %v", reg)
+		}
 
-	c2 := dialWebhookHost(t, srv, "/v1/host", "replace-clobber-host", "krk_1")
-	defer c2.CloseNow()
-	_ = readJSON(t, ctx, c2)
-	writeJSONFrame(t, ctx, c2, map[string]any{"type": "webhooks", "entryIds": []string{"entry_new_host_12345"}})
-	if reg := readJSON(t, ctx, c2); reg["type"] != "webhooks_result" {
-		t.Fatalf("c2 registration: %v", reg)
-	}
+		c2, _ := dialHostPipe(t, gw, "replace-clobber-host")
+		writeJSONFrame(t, ctx, c2, map[string]any{"type": "webhooks", "entryIds": []string{"entry_new_host_12345"}})
+		if reg := readJSON(t, ctx, c2); reg["type"] != "webhooks_result" {
+			t.Fatalf("c2 registration: %v", reg)
+		}
 
-	// c1 has not read its 4409 close frame; its frame must be discarded.
-	raw, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
-	wctx, wcancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	_ = c1.Write(wctx, websocket.MessageText, raw)
-	wcancel()
-	time.Sleep(200 * time.Millisecond)
-	gw.mu.Lock()
-	_, hasNew := gw.entries["entry_new_host_12345"]
-	_, hasOld := gw.entries["entry_old_host_12345"]
-	gw.mu.Unlock()
-	if !hasNew || hasOld {
-		t.Fatalf("replaced peer clobbered routes: hasNew=%v hasOld=%v", hasNew, hasOld)
-	}
-	c1.CloseNow()
+		// c1 has not read its 4409 close frame; its frame must be discarded.
+		writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
+		synctest.Wait()
+		// Also cover a registration decoded before retirement but waiting
+		// for the gateway lock until after the replacement registered.
+		if _, _, committed, err := gw.registerEntries(old, []string{"entry_old_host_12345"}); err != nil || committed {
+			t.Fatalf("stale registration committed=%v, err=%v", committed, err)
+		}
+		gw.mu.Lock()
+		_, hasNew := gw.entries["entry_new_host_12345"]
+		_, hasOld := gw.entries["entry_old_host_12345"]
+		gw.mu.Unlock()
+		if !hasNew || hasOld {
+			t.Fatalf("replaced peer clobbered routes: hasNew=%v hasOld=%v", hasNew, hasOld)
+		}
+		if _, _, err := c1.Read(ctx); int(websocket.CloseStatus(err)) != CloseReplaced {
+			t.Fatalf("replaced peer expected close %d, got %v", CloseReplaced, err)
+		}
+	})
 }
