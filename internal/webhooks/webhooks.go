@@ -8,6 +8,7 @@
 package webhooks
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -195,10 +198,13 @@ type webhookAckResult struct {
 }
 
 type hostSession struct {
-	key      hostKey
-	identity Identity
-	conn     *websocket.Conn
-	cancel   context.CancelFunc
+	key       hostKey
+	identity  Identity
+	conn      *websocket.Conn
+	transport net.Conn
+	cancel    context.CancelFunc
+	// closing stops application traffic before the close handshake starts.
+	closing atomic.Bool
 
 	writeMu sync.Mutex
 
@@ -216,6 +222,10 @@ func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// A delivery or reply may have queued before retirement.
+	if s.closing.Load() {
+		return net.ErrClosed
+	}
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	return s.conn.Write(wctx, websocket.MessageText, data)
@@ -223,6 +233,9 @@ func (s *hostSession) writeJSON(ctx context.Context, payload any) error {
 
 // deliver sends a frame to the host, never ahead of its welcome.
 func (s *hostSession) deliver(ctx context.Context, payload any) error {
+	if s.closing.Load() {
+		return net.ErrClosed
+	}
 	select {
 	case <-s.welcomed:
 	case <-ctx.Done():
@@ -241,6 +254,10 @@ func (s *hostSession) registerPending(deliveryID string) chan webhookAckResult {
 
 func (s *hostSession) resolvePending(deliveryID string, res webhookAckResult) {
 	s.pendingMu.Lock()
+	if s.closing.Load() {
+		s.pendingMu.Unlock()
+		return
+	}
 	ch, ok := s.pending[deliveryID]
 	if ok {
 		delete(s.pending, deliveryID)
@@ -312,10 +329,13 @@ type Gateway struct {
 
 	limiter *minuteLimiter
 
-	mu           sync.Mutex
-	draining     bool
-	closed       bool
-	hosts        map[hostKey]*hostSession
+	mu       sync.Mutex
+	draining bool
+	closed   bool
+	hosts    map[hostKey]*hostSession
+	// sessions tracks every upgraded socket through authentication and
+	// the final close handshake. Only attached sessions appear in hosts.
+	sessions     map[*hostSession]struct{}
 	disconnected map[hostKey]time.Time
 	waiters      map[hostKey]map[chan struct{}]struct{}
 	waiterCount  int
@@ -369,6 +389,7 @@ func New(opts Options) (*Gateway, error) {
 		logf:              opts.Logf,
 		limiter:           newMinuteLimiter(),
 		hosts:             map[hostKey]*hostSession{},
+		sessions:          map[*hostSession]struct{}{},
 		disconnected:      map[hostKey]time.Time{},
 		waiters:           map[hostKey]map[chan struct{}]struct{}{},
 		entries:           map[string]entryBinding{},
@@ -487,6 +508,38 @@ func (g *Gateway) saveEntriesMapLocked(entries map[string]entryBinding) error {
 	return nil
 }
 
+// hostUpgrade retains the underlying socket so forced shutdown can
+// interrupt a close handshake even when it owns the read loop.
+type hostUpgrade struct {
+	http.ResponseWriter
+	transport net.Conn
+}
+
+// Preserve websocket.Accept's 501 response when even the underlying
+// writer cannot be hijacked. Never advertise a capability it lacks.
+func (w *hostUpgrade) writer() http.ResponseWriter {
+	for rw := w.ResponseWriter; ; {
+		switch v := rw.(type) {
+		case http.Hijacker:
+			return w
+		case interface{ Unwrap() http.ResponseWriter }:
+			rw = v.Unwrap()
+		default:
+			return w.ResponseWriter
+		}
+	}
+}
+
+func (w *hostUpgrade) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *hostUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.transport = conn
+	}
+	return conn, rw, err
+}
+
 // ServeHostWS handles GET /v1/host?hostId=<id> (and /v1/webhooks/host) WebSocket connections.
 func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -531,7 +584,8 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+	upgrade := &hostUpgrade{ResponseWriter: w}
+	conn, err := websocket.Accept(upgrade.writer(), r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 		CompressionMode:    websocket.CompressionDisabled,
 	})
@@ -543,6 +597,22 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	sessionCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	session := &hostSession{
+		conn:      conn,
+		transport: upgrade.transport,
+		cancel:    cancel,
+		pending:   map[string]chan webhookAckResult{},
+		welcomed:  make(chan struct{}),
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		_ = conn.CloseNow()
+		return
+	}
+	g.sessions[session] = struct{}{}
+	g.mu.Unlock()
+
 	var identity Identity
 	if preAuth != nil {
 		identity = *preAuth
@@ -552,14 +622,14 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 		authCancel()
 		if readErr != nil {
 			if errors.Is(readErr, context.DeadlineExceeded) {
-				_ = conn.Close(websocket.StatusCode(CloseAuthTimeout), "auth_timeout")
+				g.finishClose(session, websocket.StatusCode(CloseAuthTimeout), "auth_timeout")
 			} else {
-				_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "auth_required")
+				g.finishClose(session, websocket.StatusCode(CloseUnauthorized), "auth_required")
 			}
 			return
 		}
 		if msgType != websocket.MessageText {
-			_ = conn.Close(websocket.StatusCode(CloseBadMessage), "binary_not_supported")
+			g.finishClose(session, websocket.StatusCode(CloseBadMessage), "binary_not_supported")
 			return
 		}
 		var frame struct {
@@ -567,7 +637,7 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 			Token string `json:"token"`
 		}
 		if json.Unmarshal(raw, &frame) != nil || frame.Type != "auth" || frame.Token == "" || len(frame.Token) > 4096 {
-			_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "auth_required")
+			g.finishClose(session, websocket.StatusCode(CloseUnauthorized), "auth_required")
 			return
 		}
 		vctx, vcancel := context.WithTimeout(sessionCtx, g.authTimeout)
@@ -575,29 +645,22 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 		vcancel()
 		if authErr != nil {
 			if errors.Is(authErr, ErrUnauthorized) {
-				_ = conn.Close(websocket.StatusCode(CloseUnauthorized), "unauthorized")
+				g.finishClose(session, websocket.StatusCode(CloseUnauthorized), "unauthorized")
 			} else {
-				_ = conn.Close(websocket.StatusInternalError, "auth_unavailable")
+				g.finishClose(session, websocket.StatusInternalError, "auth_unavailable")
 			}
 			return
 		}
 		identity = id
 	}
 
-	session := &hostSession{
-		key:      hostKey{owner: identity.Owner, hostID: hostID},
-		identity: identity,
-		conn:     conn,
-		cancel:   cancel,
-		pending:  map[string]chan webhookAckResult{},
-		welcomed: make(chan struct{}),
-	}
-
-	if !g.attachSession(session) {
-		_ = conn.Close(websocket.StatusGoingAway, "shutting_down")
+	session.key = hostKey{owner: identity.Owner, hostID: hostID}
+	session.identity = identity
+	if code, reason := g.attachSession(session); code != 0 {
+		g.finishClose(session, code, reason)
 		return
 	}
-	defer g.detachSession(session)
+	defer g.detachSession(sessionCtx, session)
 
 	err = session.writeJSON(sessionCtx, map[string]any{
 		"type":        "welcome",
@@ -606,7 +669,7 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 	})
 	close(session.welcomed)
 	if err != nil {
-		_ = conn.Close(websocket.StatusInternalError, "welcome_failed")
+		g.closeSession(session, websocket.StatusInternalError, "welcome_failed")
 		return
 	}
 
@@ -615,15 +678,17 @@ func (g *Gateway) ServeHostWS(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		msgType, raw, err := conn.Read(sessionCtx)
-		if err != nil {
+		if err != nil || session.closing.Load() {
+			// Conn.Close drains the handshake itself. Don't allocate
+			// further application messages for a retiring session.
 			return
 		}
 		if msgType != websocket.MessageText {
-			_ = conn.Close(websocket.StatusCode(CloseBadMessage), "binary_not_supported")
+			g.closeSession(session, websocket.StatusCode(CloseBadMessage), "binary_not_supported")
 			return
 		}
 		if closeCode, reason := g.handleHostFrame(sessionCtx, session, raw); closeCode != 0 {
-			_ = conn.Close(websocket.StatusCode(closeCode), reason)
+			g.closeSession(session, websocket.StatusCode(closeCode), reason)
 			return
 		}
 	}
@@ -646,33 +711,43 @@ func (g *Gateway) keepaliveLoop(ctx context.Context, session *hostSession) {
 	}
 
 	for {
+		if session.closing.Load() {
+			// Retired: the close goroutine owns the socket now. A ping
+			// or expiry here could cancel the session before the
+			// 4409/4401 close frame flushes.
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-expiryC:
-			_ = session.conn.Close(websocket.StatusCode(CloseUnauthorized), "expired")
-			session.cancel()
+			g.closeSession(session, websocket.StatusCode(CloseUnauthorized), "expired")
 			return
 		case <-ticker.C:
+			if session.closing.Load() {
+				return
+			}
 			pctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := session.conn.Ping(pctx)
 			cancel()
 			if err != nil {
-				_ = session.conn.Close(websocket.StatusGoingAway, "ping_timeout")
-				session.cancel()
+				g.closeSession(session, websocket.StatusGoingAway, "ping_timeout")
 				return
 			}
 		}
 	}
 }
 
-func (g *Gateway) attachSession(session *hostSession) bool {
+func (g *Gateway) attachSession(session *hostSession) (websocket.StatusCode, string) {
 	g.mu.Lock()
 	if g.closed || g.draining {
 		g.mu.Unlock()
-		return false
+		return websocket.StatusGoingAway, "shutting_down"
 	}
 	prev := g.hosts[session.key]
+	if prev != nil && prev != session {
+		g.retireLocked(prev)
+	}
 	g.hosts[session.key] = session
 	delete(g.disconnected, session.key)
 	waiters := g.waiters[session.key]
@@ -681,29 +756,39 @@ func (g *Gateway) attachSession(session *hostSession) bool {
 
 	if prev != nil && prev != session {
 		prev.failAllPending("offline")
-		go func(c *websocket.Conn) {
-			_ = c.Close(websocket.StatusCode(CloseReplaced), "replaced")
-			_ = c.CloseNow()
-		}(prev.conn)
-		prev.cancel()
+		go g.finishClose(prev, websocket.StatusCode(CloseReplaced), "replaced")
 	}
 	for ch := range waiters {
 		close(ch)
 	}
-	return true
+	return 0, ""
 }
 
-func (g *Gateway) detachSession(session *hostSession) {
+func (g *Gateway) detachSession(ctx context.Context, session *hostSession) {
 	g.mu.Lock()
-	if g.hosts[session.key] == session {
-		delete(g.hosts, session.key)
-		g.disconnected[session.key] = g.now()
+	if g.hosts[session.key] != session {
+		g.mu.Unlock()
+		// Another path claimed retirement. On every handler exit, including
+		// a failed welcome or invalid frame, let that owner cancel first.
+		// Returning earlier could abort an in-flight ping and lose 4401/4409.
+		<-ctx.Done()
+		return
 	}
+	session.closing.Store(true)
+	delete(g.hosts, session.key)
+	delete(g.sessions, session)
+	g.disconnected[session.key] = g.now()
 	g.mu.Unlock()
 	session.failAllPending("offline")
+	// A read error need not close the hijacked socket. No retirement
+	// owner remains to release it once this handler removes the session.
+	_ = session.conn.CloseNow()
 }
 
 func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw []byte) (int, string) {
+	if session.closing.Load() {
+		return 0, ""
+	}
 	var envelope struct {
 		Type       string   `json:"type"`
 		HostID     string   `json:"hostId"`
@@ -750,9 +835,12 @@ func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw
 			seen[id] = struct{}{}
 			unique = append(unique, id)
 		}
-		routed, taken, err := g.registerEntries(session.key, unique)
+		routed, taken, committed, err := g.registerEntries(session, unique)
 		if err != nil {
 			return int(websocket.StatusInternalError), "store_error"
+		}
+		if !committed {
+			return 0, ""
 		}
 		_ = session.writeJSON(ctx, map[string]any{
 			"type":     "webhooks_result",
@@ -782,7 +870,8 @@ func (g *Gateway) handleHostFrame(ctx context.Context, session *hostSession, raw
 	}
 }
 
-func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []string, taken []string, err error) {
+func (g *Gateway) registerEntries(session *hostSession, entryIDs []string) (routed []string, taken []string, committed bool, err error) {
+	key := session.key
 	routed = []string{}
 	taken = []string{}
 	want := make(map[string]struct{}, len(entryIDs))
@@ -792,6 +881,13 @@ func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []stri
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	// A retired (replaced/revoked) session must not mutate routes: it
+	// shares its key with any replacement, so identity, not the key,
+	// decides. Checked under g.mu to close the race with retirement.
+	if g.hosts[key] != session {
+		return nil, nil, false, nil
+	}
 
 	nowMs := g.now().UnixMilli()
 	next := maps.Clone(g.entries)
@@ -829,11 +925,11 @@ func (g *Gateway) registerEntries(key hostKey, entryIDs []string) (routed []stri
 			if g.logf != nil {
 				g.logf("webhooks: failed to persist route store %s: %v", g.storePath, err)
 			}
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		g.entries = next
 	}
-	return routed, taken, nil
+	return routed, taken, true, nil
 }
 
 // ServeHook handles POST|PUT|PATCH /hooks/<entryId>.
@@ -1057,22 +1153,72 @@ func (g *Gateway) waitForHost(ctx context.Context, key hostKey) *hostSession {
 	return s
 }
 
+// retireLocked removes the current session under g.mu. Only the caller
+// that removes it owns the handshake and must call finishClose.
+func (g *Gateway) retireLocked(s *hostSession) {
+	s.closing.Store(true)
+	delete(g.hosts, s.key)
+	g.disconnected[s.key] = g.now()
+}
+
+// closeSession competes with replacement and revocation under the same lock.
+func (g *Gateway) closeSession(s *hostSession, code websocket.StatusCode, reason string) {
+	g.mu.Lock()
+	if g.hosts[s.key] != s {
+		g.mu.Unlock()
+		return
+	}
+	g.retireLocked(s)
+	g.mu.Unlock()
+
+	s.failAllPending("offline")
+	g.finishClose(s, code, reason)
+}
+
+func (g *Gateway) finishClose(s *hostSession, code websocket.StatusCode, reason string) {
+	// The read loop can exit first. Keep the socket visible to Gateway.Close
+	// until the handshake and transport shutdown have both finished.
+	defer func() {
+		g.mu.Lock()
+		delete(g.sessions, s)
+		g.mu.Unlock()
+	}()
+	// Bound the entire handshake. Conn.Close can drain a partial frame
+	// payload outside its own header read timeout.
+	timer := time.AfterFunc(writeTimeout, s.interruptTransport)
+	defer timer.Stop()
+	// Cancelling an outstanding Read too early can turn 4409/4401 into EOF.
+	_ = s.conn.Close(code, reason)
+	_ = s.conn.CloseNow()
+	s.cancel()
+}
+
+// interruptTransport also interrupts a read owned by Conn.Close, which
+// doesn't use the session context and can't be interrupted by CloseNow.
+func (s *hostSession) interruptTransport() {
+	if s.transport == nil {
+		return
+	}
+	if err := s.transport.SetDeadline(time.Unix(1, 0)); err != nil && !errors.Is(err, net.ErrClosed) {
+		_ = s.transport.Close()
+	}
+}
+
 // RevokeStale disconnects any host socket whose authentication identity has been revoked (e.g. key reset).
 func (g *Gateway) RevokeStale() {
 	g.mu.Lock()
 	var stale []*hostSession
 	for _, s := range g.hosts {
 		if g.auth.IsStale(s.identity) {
+			// New deliveries enter the reconnect grace window immediately.
+			g.retireLocked(s)
 			stale = append(stale, s)
 		}
 	}
 	g.mu.Unlock()
 	for _, s := range stale {
-		go func(c *websocket.Conn) {
-			_ = c.Close(websocket.StatusCode(CloseUnauthorized), "revoked")
-			_ = c.CloseNow()
-		}(s.conn)
-		s.cancel()
+		s.failAllPending("offline")
+		go g.finishClose(s, websocket.StatusCode(CloseUnauthorized), "revoked")
 	}
 }
 
@@ -1098,10 +1244,12 @@ func (g *Gateway) Close() {
 	g.mu.Lock()
 	g.draining = true
 	g.closed = true
-	sessions := make([]*hostSession, 0, len(g.hosts))
-	for _, s := range g.hosts {
-		sessions = append(sessions, s)
+	sessions := g.sessions
+	for s := range sessions {
+		s.closing.Store(true)
 	}
+	g.hosts = map[hostKey]*hostSession{}
+	g.sessions = map[*hostSession]struct{}{}
 	waiters := g.waiters
 	g.waiters = map[hostKey]map[chan struct{}]struct{}{}
 	g.mu.Unlock()
@@ -1111,10 +1259,15 @@ func (g *Gateway) Close() {
 			close(ch)
 		}
 	}
-	for _, s := range sessions {
-		s.failAllPending("offline")
-		_ = s.conn.CloseNow()
+	// CloseNow waits for an in-progress close handshake. On forced
+	// shutdown, interrupt all session reads before waiting on any socket.
+	for s := range sessions {
 		s.cancel()
+	}
+	for s := range sessions {
+		s.failAllPending("offline")
+		s.interruptTransport()
+		_ = s.conn.CloseNow()
 	}
 }
 
