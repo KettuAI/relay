@@ -4,6 +4,16 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-30
+
+- Retires replaced and revoked webhook host sessions synchronously before starting the WebSocket
+  close handshake, so peers receive the `4409` or `4401` close code instead of an abrupt EOF while
+  closing sockets can no longer accept deliveries, send replies, or overwrite routes. Shutdown now
+  also interrupts in-flight upgrade and close handshakes (#76, #80, thanks @qq01-hub, @arixbit).
+- Rejects `KETTU_RELAY_JOIN_TIMEOUT` and `KETTU_RELAY_WEBHOOK_GRACE` values that overflow
+  `time.Duration` instead of silently falling back to defaults, and caps numeric count settings at
+  `2147483647` (#74, #78, thanks @qq01-hub, @arixbit).
+
 ## [0.1.11] - 2026-12-29
 
 - Recovers from a damaged sync index: `POST /v1/sync/reset` keeps the damaged `index.json` aside and
