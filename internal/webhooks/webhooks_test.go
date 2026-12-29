@@ -1064,3 +1064,167 @@ func TestWebhookRegisterEntriesRollsBackOnSaveFailure(t *testing.T) {
 		t.Fatalf("recovery registration failed: %v", reg)
 	}
 }
+
+func TestReplacedWebhookHostGetsCloseCode(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	c1 := dialWebhookHost(t, srv, "/v1/host", "close-code-host", "krk_1")
+	_ = readJSON(t, ctx, c1)
+	c2 := dialWebhookHost(t, srv, "/v1/host", "close-code-host", "krk_1")
+	defer c2.CloseNow()
+	_ = readJSON(t, ctx, c2)
+
+	_, _, err = c1.Read(ctx)
+	if got := int(websocket.CloseStatus(err)); got != CloseReplaced {
+		t.Fatalf("replaced webhook host got close code %d (%v), want %d", got, err, CloseReplaced)
+	}
+}
+
+func TestRevokedWebhookHostGetsCloseCode(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	c := dialWebhookHost(t, srv, "/v1/host", "revoke-code-host", "krk_1")
+	_ = readJSON(t, ctx, c)
+
+	auth.mu.Lock()
+	auth.minGen = 2
+	auth.mu.Unlock()
+	gw.RevokeStale()
+
+	_, _, err = c.Read(ctx)
+	if got := int(websocket.CloseStatus(err)); got != CloseUnauthorized {
+		t.Fatalf("revoked webhook host got close code %d (%v), want %d", got, err, CloseUnauthorized)
+	}
+}
+
+// A revoked peer that withholds its Close reply must be retired
+// synchronously: detached from hosts, pending deliveries failed, and
+// frames it sends during the close handshake must not mutate routes.
+func TestRevokedHostRetiredSynchronously(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	c := dialWebhookHost(t, srv, "/v1/host", "revoke-retire-host", "krk_1")
+	_ = readJSON(t, ctx, c)
+	writeJSONFrame(t, ctx, c, map[string]any{"type": "webhooks", "entryIds": []string{"entry_before_revoke_1"}})
+	if reg := readJSON(t, ctx, c); reg["type"] != "webhooks_result" {
+		t.Fatalf("initial registration: %v", reg)
+	}
+
+	// Park a pending delivery on the session.
+	gw.mu.Lock()
+	sess := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
+	gw.mu.Unlock()
+	if sess == nil {
+		t.Fatal("session not in hosts")
+	}
+	pending := sess.registerPending("delivery-1")
+
+	auth.mu.Lock()
+	auth.minGen = 2
+	auth.mu.Unlock()
+	gw.RevokeStale()
+
+	// Immediately detached, before any close handshake completes.
+	gw.mu.Lock()
+	_, stillHost := gw.hosts[hostKey{owner: "default", hostID: "revoke-retire-host"}]
+	gw.mu.Unlock()
+	if stillHost {
+		t.Fatal("revoked session still in hosts after RevokeStale")
+	}
+	select {
+	case res := <-pending:
+		if res.status != "offline" {
+			t.Fatalf("pending status = %q, want offline", res.status)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending delivery not failed by RevokeStale")
+	}
+
+	// The peer has not read the close frame; a webhooks frame sent now
+	// must not mutate the route table.
+	raw, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{"entry_after_revoke_1"}})
+	wctx, wcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_ = c.Write(wctx, websocket.MessageText, raw)
+	wcancel()
+	time.Sleep(200 * time.Millisecond)
+	gw.mu.Lock()
+	_, hasBefore := gw.entries["entry_before_revoke_1"]
+	_, hasAfter := gw.entries["entry_after_revoke_1"]
+	gw.mu.Unlock()
+	if !hasBefore || hasAfter {
+		t.Fatalf("revoked peer mutated routes: hasBefore=%v hasAfter=%v", hasBefore, hasAfter)
+	}
+	c.CloseNow()
+}
+
+// A replaced session's in-flight webhooks frame must not clobber the
+// replacement session's routes (they share the same host key).
+func TestReplacedHostCannotClobberRoutes(t *testing.T) {
+	auth := &fakeAuth{tokens: map[string]Identity{"krk_1": {Owner: "default", Generation: 1}}}
+	gw, err := New(Options{Auth: auth, GracePeriod: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	c1 := dialWebhookHost(t, srv, "/v1/host", "replace-clobber-host", "krk_1")
+	_ = readJSON(t, ctx, c1)
+	writeJSONFrame(t, ctx, c1, map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
+	if reg := readJSON(t, ctx, c1); reg["type"] != "webhooks_result" {
+		t.Fatalf("c1 registration: %v", reg)
+	}
+
+	c2 := dialWebhookHost(t, srv, "/v1/host", "replace-clobber-host", "krk_1")
+	defer c2.CloseNow()
+	_ = readJSON(t, ctx, c2)
+	writeJSONFrame(t, ctx, c2, map[string]any{"type": "webhooks", "entryIds": []string{"entry_new_host_12345"}})
+	if reg := readJSON(t, ctx, c2); reg["type"] != "webhooks_result" {
+		t.Fatalf("c2 registration: %v", reg)
+	}
+
+	// c1 has not read its 4409 close frame; its frame must be discarded.
+	raw, _ := json.Marshal(map[string]any{"type": "webhooks", "entryIds": []string{"entry_old_host_12345"}})
+	wctx, wcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_ = c1.Write(wctx, websocket.MessageText, raw)
+	wcancel()
+	time.Sleep(200 * time.Millisecond)
+	gw.mu.Lock()
+	_, hasNew := gw.entries["entry_new_host_12345"]
+	_, hasOld := gw.entries["entry_old_host_12345"]
+	gw.mu.Unlock()
+	if !hasNew || hasOld {
+		t.Fatalf("replaced peer clobbered routes: hasNew=%v hasOld=%v", hasNew, hasOld)
+	}
+	c1.CloseNow()
+}
