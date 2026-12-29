@@ -1328,3 +1328,158 @@ func TestMaxDevicesPerHostCountsWaitingDevices(t *testing.T) {
 		}
 	})
 }
+
+type gatedDeviceAdmission struct {
+	keyAdmission
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a *gatedDeviceAdmission) Device(ctx context.Context, _ string, _ DeviceMessage, _ Grant) error {
+	a.entered <- struct{}{}
+	select {
+	case <-a.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPendingQueueDoesNotCountWaitingDevices(t *testing.T) {
+	t.Run("waiting devices do not shrink MaxDevicesPerHost", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        8,
+			MaxPendingDevices:        2,
+		})
+		host := h.ready()
+
+		// Fill all 8 host slots with waiting devices even though MaxPendingDevices is 2.
+		tokens := make([]string, 0, 8)
+		devs := make([]*websocket.Conn, 0, 8)
+		for i := range 8 {
+			d := h.dial("/v1/hosts/" + h.id + "/connect")
+			sendJSON(t, d, map[string]any{"type": "connect"})
+			incoming := readText(t, host)
+			if incoming["type"] != "incoming" || !IsToken(incoming["token"]) {
+				t.Fatalf("device %d: expected incoming, got %v", i+1, incoming)
+			}
+			devs = append(devs, d)
+			tokens = append(tokens, incoming["token"])
+		}
+
+		// A 9th device is still refused with 4429 at connect because all 8 host slots are occupied.
+		over := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, over, map[string]any{"type": "connect"})
+		expectClose(t, over, CloseTooMany)
+
+		// Accepting all 8 waiting devices succeeds.
+		for i, tok := range tokens {
+			accept := h.dial("/v1/hosts/" + h.id + "/accept/" + tok)
+			if m := readText(t, devs[i]); m["type"] != "joined" {
+				t.Fatalf("device %d not joined: %v", i+1, m)
+			}
+			live(t, accept)
+		}
+		if st := h.relay.Stats(); st.Pairs != 8 || st.Devices != 8 {
+			t.Fatalf("stats = %+v, want Pairs=8 Devices=8", st)
+		}
+	})
+
+	t.Run("waiting devices do not interfere with opened queue eviction", func(t *testing.T) {
+		h := newHarness(t, Options{
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        8,
+			MaxPendingDevices:        2,
+		})
+		host := h.ready()
+
+		// Put 2 devices into waiting state (slots 1 and 2 of 8).
+		waitingTokens := make([]string, 0, 2)
+		waitingDevs := make([]*websocket.Conn, 0, 2)
+		for range 2 {
+			d := h.dial("/v1/hosts/" + h.id + "/connect")
+			sendJSON(t, d, map[string]any{"type": "connect"})
+			incoming := readText(t, host)
+			if incoming["type"] != "incoming" {
+				t.Fatalf("expected incoming, got %v", incoming)
+			}
+			waitingDevs = append(waitingDevs, d)
+			waitingTokens = append(waitingTokens, incoming["token"])
+		}
+
+		// Queue 2 idle opened sockets (filling MaxPendingDevices=2).
+		idle1 := h.dial("/v1/hosts/" + h.id + "/connect")
+		expectPong(t, idle1)
+		idle2 := h.dial("/v1/hosts/" + h.id + "/connect")
+		expectPong(t, idle2)
+
+		// A 3rd pre-connect socket evicts idle1 (oldest opened), not either waiting device.
+		third := h.dial("/v1/hosts/" + h.id + "/connect")
+		expectClose(t, idle1, CloseTooMany)
+		sendJSON(t, third, map[string]any{"type": "connect"})
+		incoming := readText(t, host)
+		if incoming["type"] != "incoming" {
+			t.Fatalf("expected incoming for third device, got %v", incoming)
+		}
+		expectPong(t, idle2)
+
+		// Earlier waiting devices are still intact and joinable.
+		for i, tok := range waitingTokens {
+			accept := h.dial("/v1/hosts/" + h.id + "/accept/" + tok)
+			if m := readText(t, waitingDevs[i]); m["type"] != "joined" {
+				t.Fatalf("waiting device %d not joined: %v", i, m)
+			}
+			live(t, accept)
+		}
+	})
+
+	t.Run("verifying devices still count toward MaxPendingDevices", func(t *testing.T) {
+		adm := &gatedDeviceAdmission{
+			keyAdmission: keyAdmission{key: "secret"},
+			entered:      make(chan struct{}, 4),
+			release:      make(chan struct{}),
+		}
+		h := newHarness(t, Options{
+			Admission:                adm,
+			ConnectionsPerMinute:     10000,
+			DevicesPerMinute:         10000,
+			MaxConnectionsPerAddress: 1000,
+			MaxDevicesPerHost:        8,
+			MaxPendingDevices:        2,
+		})
+		host := h.ready()
+
+		// Two devices enter verifying and hold both pending slots.
+		for range 2 {
+			d := h.dial("/v1/hosts/" + h.id + "/connect")
+			sendJSON(t, d, map[string]any{"type": "connect"})
+			<-adm.entered
+		}
+
+		// While both pending slots are verifying (no opened socket to evict), a 3rd socket is refused.
+		refused := h.dial("/v1/hosts/" + h.id + "/connect")
+		expectClose(t, refused, CloseTooMany)
+
+		// Releasing one verifying device moves it to waiting, freeing a pending slot.
+		adm.release <- struct{}{}
+		if m := readText(t, host); m["type"] != "incoming" {
+			t.Fatalf("expected incoming after first verify release, got %v", m)
+		}
+
+		// Now a 3rd device is admitted and can connect once verifying finishes.
+		third := h.dial("/v1/hosts/" + h.id + "/connect")
+		sendJSON(t, third, map[string]any{"type": "connect"})
+		<-adm.entered
+		close(adm.release)
+		for range 2 {
+			if m := readText(t, host); m["type"] != "incoming" {
+				t.Fatalf("expected incoming after releasing remaining verifies, got %v", m)
+			}
+		}
+	})
+}

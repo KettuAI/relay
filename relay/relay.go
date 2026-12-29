@@ -73,8 +73,9 @@ type Options struct {
 	// MaxDevicesPerHost caps the waiting and joined device sockets one host id may have at once;
 	// past it, a device's connect is closed with 4429.
 	MaxDevicesPerHost int
-	// MaxPendingDevices caps a host id's device sockets that have not joined. When it is full, a
-	// new device takes the place of the oldest one that has not even sent its connect.
+	// MaxPendingDevices caps a host id's pre-admission device sockets (opened or verifying).
+	// When it is full, a new device takes the place of the oldest one that has not even sent its
+	// connect.
 	MaxPendingDevices int
 	// JoinTimeout is how long a joined pair has for the host's side to send its first binary
 	// message, which shows the host took the device; a pair that stays silent is closed with
@@ -424,13 +425,14 @@ func (r *Relay) serveSocket(conn *websocket.Conn, path SocketPath, origin string
 	<-s.written
 }
 
-// makeRoom reports whether a host id can take one more pending device, closing the oldest that
-// sent no connect when the pending ones are at their cap. Runs with r.mu held.
+// makeRoom reports whether a host id can take one more pre-admission device (opened or verifying),
+// closing the oldest that sent no connect when the pending queue is at its cap. Waiting and joined
+// devices occupy host slots bounded by MaxDevicesPerHost instead. Runs with r.mu held.
 func (r *Relay) makeRoom(rm *room) bool {
 	var oldest *socket
 	pending := 0
 	for d := range rm.devices {
-		if d.state == joined {
+		if d.state != opened && d.state != verifying {
 			continue
 		}
 		pending++

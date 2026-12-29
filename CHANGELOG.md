@@ -4,6 +4,24 @@ All notable changes to kettu-relay. Versions follow [semantic versioning](https:
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-29
+
+- Recovers from a damaged sync index: `POST /v1/sync/reset` keeps the damaged `index.json` aside and
+  starts a clean vault under a generation no device has seen, so devices that synced before are told
+  instead of missing new items. Index and blob writes now survive a crash (#71, #84, #88, #93,
+  thanks @qq01-hub).
+- Keeps a sync item readable while another device saves it. The read could return `404`, and the
+  client then skipped that update (#79, #93, thanks @qq01-hub).
+- Starts with a damaged `webhooks.json`: the file is kept aside and the routes are rebuilt as hosts
+  reconnect. A route that cannot be saved is rolled back instead of acknowledged (#73, #84, thanks
+  @qq01-hub).
+- Delivers a webhook that was queued during a host's reconnect only after the host's welcome, so it
+  is no longer lost with a `503` (#87, #89).
+- Counts only devices that have not asked to join yet against `MaxPendingDevices`, so a low value no
+  longer lowers the per-host device cap (#70, #84, thanks @qq01-hub).
+- Lets only one `kettu-relay web update` run at a time: an updater that lost its lock stops before it
+  changes the served version (#72, #84, thanks @qq01-hub).
+
 ## [0.1.10] - 2026-12-25
 
 - Counts waiting devices alongside joined devices when enforcing `MaxDevicesPerHost` and re-checks
