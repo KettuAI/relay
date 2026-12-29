@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -446,8 +448,10 @@ func TestSyncStoreCorruptIndexRecoveryViaReset(t *testing.T) {
 			if rReset.StatusCode != http.StatusOK {
 				t.Fatalf("POST /v1/sync/reset status = %d, want 200 (%v)", rReset.StatusCode, resetOut)
 			}
-			if gen := int(resetOut["vaultGeneration"].(float64)); gen != 1 {
-				t.Fatalf("vaultGeneration after corrupt reset = %d, want 1", gen)
+			// The old generation is lost with the file, so the new one must be one no device has seen.
+			gen := int(resetOut["vaultGeneration"].(float64))
+			if gen != int(fixedNow.Unix()) {
+				t.Fatalf("vaultGeneration after corrupt reset = %d, want %d", gen, fixedNow.Unix())
 			}
 			if used := int(resetOut["usedBytes"].(float64)); used != 0 {
 				t.Fatalf("usedBytes after corrupt reset = %d, want 0", used)
@@ -474,9 +478,18 @@ func TestSyncStoreCorruptIndexRecoveryViaReset(t *testing.T) {
 			}
 
 			freshPayload := []byte("fresh-ciphertext")
-			rPut := doReq(t, srv2, http.MethodPut, "/v1/sync/items/memory/item2", "krk_a", freshPayload, map[string]string{
+			// A device that synced before the reset is told, instead of writing next to a stale cursor.
+			rStale := doReq(t, srv2, http.MethodPut, "/v1/sync/items/memory/item2", "krk_a", freshPayload, map[string]string{
 				"X-Sync-Schema-Version":   "1",
 				"X-Sync-Vault-Generation": "1",
+			})
+			rStale.Body.Close()
+			if rStale.StatusCode != http.StatusConflict {
+				t.Fatalf("put with the old generation = %d, want 409", rStale.StatusCode)
+			}
+			rPut := doReq(t, srv2, http.MethodPut, "/v1/sync/items/memory/item2", "krk_a", freshPayload, map[string]string{
+				"X-Sync-Schema-Version":   "1",
+				"X-Sync-Vault-Generation": strconv.Itoa(gen),
 			})
 			rPut.Body.Close()
 			if rPut.StatusCode != http.StatusOK {
@@ -497,4 +510,53 @@ func TestSyncStoreCorruptIndexRecoveryViaReset(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A live item stays readable while another device saves it: a client skips the update on a 404.
+func TestSyncStoreGetDuringPut(t *testing.T) {
+	store, err := New(Options{Dir: t.TempDir(), Auth: mapAuth{"krk_a": "default"}, RequestsPerMinute: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Straight to the handler: over HTTP the reads are too far apart to meet a save.
+	do := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/v1/sync/items/memory/item1", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer krk_a")
+		req.Header.Set("X-Sync-Schema-Version", "1")
+		req.Header.Set("X-Sync-Vault-Generation", "1")
+		rec := httptest.NewRecorder()
+		store.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := do(http.MethodPut, "ciphertext-0"); rec.Code != http.StatusOK {
+		t.Fatalf("seed put = %d", rec.Code)
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if rec := do(http.MethodGet, ""); rec.Code != http.StatusOK || !strings.HasPrefix(rec.Body.String(), "ciphertext-") {
+					t.Errorf("get during put = %d %q, want 200", rec.Code, rec.Body)
+					return
+				}
+			}
+		}()
+	}
+	for i := 1; i <= 100; i++ {
+		if rec := do(http.MethodPut, "ciphertext-"+strconv.Itoa(i)); rec.Code != http.StatusOK {
+			t.Errorf("put %d = %d", i, rec.Code)
+			break
+		}
+	}
+	close(done)
+	wg.Wait()
 }
