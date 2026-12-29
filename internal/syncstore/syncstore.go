@@ -549,10 +549,17 @@ func (s *Store) handleGet(w http.ResponseWriter, st *namespaceState, domain, ite
 	gen := st.index.Generation
 	item := st.index.Items[itemKey(domain, itemID)]
 	var cp itemEntry
+	var raw []byte
+	var readErr error
 	found := false
 	if item != nil && !isExpiredTombstone(item, nowMs) {
 		cp = *item
 		found = true
+		// Read under the lock: a concurrent save, delete or reset removes the blob right after it
+		// swaps the index, and a client takes the 404 for an item that does not exist.
+		if !cp.Deleted && cp.BlobPath != "" {
+			raw, readErr = os.ReadFile(filepath.Join(st.dir, cp.BlobPath))
+		}
 	}
 	st.mu.Unlock()
 
@@ -590,13 +597,7 @@ func (s *Store) handleGet(w http.ResponseWriter, st *namespaceState, domain, ite
 		return
 	}
 
-	if cp.BlobPath == "" {
-		writeError(w, http.StatusNotFound, "not_found", "Sync item not found.", nil)
-		return
-	}
-	blobFile := filepath.Join(st.dir, cp.BlobPath)
-	raw, err := os.ReadFile(blobFile)
-	if err != nil {
+	if cp.BlobPath == "" || readErr != nil {
 		writeError(w, http.StatusNotFound, "not_found", "Sync item not found.", nil)
 		return
 	}
@@ -845,7 +846,10 @@ func (s *Store) handleReset(w http.ResponseWriter, st *namespaceState, now time.
 		nextGen = st.index.Generation + 1
 	} else if errors.Is(err, ErrCorruptIndex) {
 		corruptErr = err
-		nextGen = 1
+		// The old generation is unknown, and reusing it would leave other devices with a cursor past
+		// every new item. Unix seconds are above any generation counted up from 1, and above the one
+		// an earlier recovery picked.
+		nextGen = max(int(now.Unix()), 2)
 	} else {
 		if s.logf != nil {
 			s.logf("syncstore: %v", err)
@@ -856,15 +860,20 @@ func (s *Store) handleReset(w http.ResponseWriter, st *namespaceState, now time.
 
 	aside := ""
 	if corruptErr != nil {
+		// Copy instead of rename, so index.json is never missing: a crash in between would otherwise
+		// start an empty vault at generation 1.
 		aside = corruptAsidePath(idxPath, nowMs)
-		if err := os.Rename(idxPath, aside); err != nil {
+		raw, err := os.ReadFile(idxPath)
+		if err == nil {
+			err = writeFileAtomic(aside, raw)
+		}
+		if err != nil {
 			if s.logf != nil {
-				s.logf("syncstore: failed to move corrupt index %s aside: %v", idxPath, err)
+				s.logf("syncstore: failed to preserve corrupt index %s: %v", idxPath, err)
 			}
 			writeError(w, http.StatusInternalServerError, "internal", "Failed to reset sync vault.", nil)
 			return
 		}
-		syncDir(st.dir)
 	}
 
 	updatedAt := nowMs
@@ -876,8 +885,7 @@ func (s *Store) handleReset(w http.ResponseWriter, st *namespaceState, now time.
 	}
 	if err := st.writeIndexLocked(nextIndex); err != nil {
 		if aside != "" {
-			_ = os.Rename(aside, idxPath)
-			syncDir(st.dir)
+			_ = os.Remove(aside)
 		}
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to reset sync vault.", nil)
 		return
