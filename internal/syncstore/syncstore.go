@@ -607,6 +607,14 @@ func (s *Store) handleGet(w http.ResponseWriter, st *namespaceState, domain, ite
 	_, _ = w.Write(raw)
 }
 
+func (s *Store) commitTimeLocked(st *namespaceState) int64 {
+	nowMs := s.now().UnixMilli()
+	if previous := st.index.UpdatedAt; previous != nil {
+		nowMs = max(nowMs, *previous)
+	}
+	return nowMs
+}
+
 func (s *Store) handlePut(w http.ResponseWriter, r *http.Request, st *namespaceState, domain, itemID string, now time.Time) {
 	schemaVersion, ok := parsePositiveIntHeader(r.Header.Get("X-Sync-Schema-Version"))
 	if !ok {
@@ -693,6 +701,7 @@ func (s *Store) handlePut(w http.ResponseWriter, r *http.Request, st *namespaceS
 		oldBlob = filepath.Join(st.dir, existing.BlobPath)
 	}
 
+	nowMs = s.commitTimeLocked(st)
 	st.index.NextRevision++
 	rev := st.index.NextRevision
 	updatedAt := nowMs
@@ -798,9 +807,10 @@ func (s *Store) handleDelete(w http.ResponseWriter, r *http.Request, st *namespa
 		oldBlob = filepath.Join(st.dir, effective.BlobPath)
 	}
 
+	nowMs = s.commitTimeLocked(st)
 	st.index.NextRevision++
 	rev := st.index.NextRevision
-	expiresAt := now.Add(TombstoneTTL).UnixMilli()
+	expiresAt := nowMs + TombstoneTTL.Milliseconds()
 	updatedAt := nowMs
 	st.index.UpdatedAt = &updatedAt
 	effective.BlobPath = ""

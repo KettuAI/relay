@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -56,11 +57,14 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 		"krk_alice": "alice",
 		"krk_bob":   "bob",
 	}
+	var clock atomic.Int64
+	clock.Store(2000)
 	store, err := New(Options{
 		Dir:        dir,
 		Auth:       auth,
 		QuotaBytes: 100,
 		MaxItems:   20,
+		Now:        func() time.Time { return time.UnixMilli(clock.Load()) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +133,21 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("expected 413 quota exceeded, got %d", resp.StatusCode)
 	}
 
+	// Committed timestamps stay monotonic even when the wall clock moves back.
+	clock.Store(1000)
+	delete(putHdrs, "If-None-Match")
+	resp = doReq(t, srv, http.MethodPut, "/v1/sync/items/secrets/provider.openai", "krk_alice", payload, putHdrs)
+	putOut = nil
+	err = json.NewDecoder(resp.Body).Decode(&putOut)
+	resp.Body.Close()
+	etag, ok := putOut["etag"].(string)
+	if err != nil || resp.StatusCode != http.StatusOK || !ok || etag == "" ||
+		putOut["revision"] != float64(2) || putOut["updatedAt"] != float64(2000) {
+		t.Errorf("put after clock rollback = %d %+v (%v)", resp.StatusCode, putOut, err)
+	}
+
 	// Delete with If-Match -> tombstone -> GET returns 410, incremental since=0 returns deleted item.
+	clock.Store(500)
 	resp = doReq(t, srv, http.MethodDelete, "/v1/sync/items/secrets/provider.openai", "krk_alice", nil, map[string]string{
 		"If-Match": `"` + etag + `"`,
 	})
@@ -139,9 +157,26 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 	}
 
 	resp = doReq(t, srv, http.MethodGet, "/v1/sync/items/secrets/provider.openai", "krk_alice", nil, nil)
+	var tombstone struct {
+		Revision           int
+		UpdatedAt          int64
+		TombstoneExpiresAt int64
+	}
+	err = json.NewDecoder(resp.Body).Decode(&tombstone)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusGone {
 		t.Fatalf("expected 410 tombstone, got %d", resp.StatusCode)
+	}
+	if err != nil || tombstone.Revision != 3 || tombstone.UpdatedAt != 2000 || tombstone.TombstoneExpiresAt != 2000+TombstoneTTL.Milliseconds() {
+		t.Errorf("tombstone after clock rollback = %+v (%v)", tombstone, err)
+	}
+
+	resp = doReq(t, srv, http.MethodGet, "/v1/sync/status", "krk_alice", nil, nil)
+	var statusOut map[string]any
+	err = json.NewDecoder(resp.Body).Decode(&statusOut)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || statusOut["updatedAt"] != float64(2000) {
+		t.Errorf("status after clock rollback = %d %+v (%v)", resp.StatusCode, statusOut, err)
 	}
 
 	resp = doReq(t, srv, http.MethodGet, "/v1/sync/items?since=0", "krk_alice", nil, nil)
@@ -154,7 +189,7 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&listOut)
 	resp.Body.Close()
-	if len(listOut.Items) != 1 || !listOut.Items[0].Deleted || listOut.NextCursor != 2 {
+	if len(listOut.Items) != 1 || !listOut.Items[0].Deleted || listOut.NextCursor != 3 {
 		t.Fatalf("unexpected incremental list: %+v", listOut)
 	}
 
