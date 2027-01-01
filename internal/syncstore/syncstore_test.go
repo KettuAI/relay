@@ -137,12 +137,14 @@ func TestSyncStoreFullLifecycleAndIsolation(t *testing.T) {
 	clock.Store(1000)
 	delete(putHdrs, "If-None-Match")
 	resp = doReq(t, srv, http.MethodPut, "/v1/sync/items/secrets/provider.openai", "krk_alice", payload, putHdrs)
+	putOut = nil
 	err = json.NewDecoder(resp.Body).Decode(&putOut)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK || putOut["revision"] != float64(2) || putOut["updatedAt"] != float64(2000) {
+	etag, ok := putOut["etag"].(string)
+	if err != nil || resp.StatusCode != http.StatusOK || !ok || etag == "" ||
+		putOut["revision"] != float64(2) || putOut["updatedAt"] != float64(2000) {
 		t.Errorf("put after clock rollback = %d %+v (%v)", resp.StatusCode, putOut, err)
 	}
-	etag = putOut["etag"].(string)
 
 	// Delete with If-Match -> tombstone -> GET returns 410, incremental since=0 returns deleted item.
 	clock.Store(500)
